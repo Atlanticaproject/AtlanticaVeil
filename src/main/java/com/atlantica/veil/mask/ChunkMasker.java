@@ -12,6 +12,7 @@ import com.github.retrooper.packetevents.protocol.world.chunk.palette.SingletonP
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntPredicate;
 
 /**
  * Computes the hidden line of a chunk and rewrites it.
@@ -27,6 +28,14 @@ public final class ChunkMasker {
     }
 
     public static ChunkSurface buildSurface(Column column, MaskSettings settings, boolean hideTileEntities) {
+        return buildSurface(column, settings, hideTileEntities, BlockClassifier::isSurface);
+    }
+
+    /**
+     * @param isSurface classifier for palette state ids; injectable so the
+     *                  masking math can be tested without the PE registry
+     */
+    public static ChunkSurface buildSurface(Column column, MaskSettings settings, boolean hideTileEntities, IntPredicate isSurface) {
         int[] top = new int[256];
 
         if (settings.fixed()) {
@@ -44,7 +53,7 @@ public final class ChunkMasker {
                         }
                         int baseY = minY + (i << 4);
                         for (int y = 15; y >= 0; y--) {
-                            if (BlockClassifier.isSurface(section.getBlockId(x, y, z))) {
+                            if (isSurface.test(section.getBlockId(x, y, z))) {
                                 surface = baseY + y;
                                 break;
                             }
