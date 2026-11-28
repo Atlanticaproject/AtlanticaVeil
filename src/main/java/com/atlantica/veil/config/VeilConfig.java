@@ -1,0 +1,114 @@
+package com.atlantica.veil.config;
+
+import com.atlantica.veil.entity.EntityCategory;
+import org.bukkit.configuration.file.FileConfiguration;
+
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.logging.Logger;
+
+/**
+ * Immutable, validated snapshot of config.yml. Values are clamped instead of
+ * failing startup, so a typo in one number cannot keep the server down.
+ */
+public record VeilConfig(
+        boolean maskChunks,
+        int depthAllowance,
+        boolean hideTileEntities,
+        Set<String> ignoredWorlds,
+        String fillerUpper,
+        String fillerLower,
+        int fillerLowerY,
+        String fillerNether,
+        String fillerEnd,
+        boolean maskNether,
+        int netherTopY,
+        boolean maskEnd,
+        int cacheSize,
+        int cacheTtlSeconds,
+        boolean rewriteBlockUpdates,
+        boolean revealEnabled,
+        int digRadius,
+        int ambientRadius,
+        int ambientIntervalTicks,
+        int revealTtlSeconds,
+        int maxRevealPositions,
+        boolean entitiesEnabled,
+        int entityIntervalTicks,
+        double entityDistance,
+        int entityChecksPerTick,
+        boolean entityLineOfSight,
+        Set<EntityCategory> entityTargets,
+        boolean debug
+) {
+
+    public boolean hides(EntityCategory category) {
+        return category != EntityCategory.PLAYER && entityTargets.contains(category);
+    }
+
+    public static VeilConfig load(FileConfiguration cfg, Logger log) {
+        Set<String> ignored = new HashSet<>();
+        for (String world : cfg.getStringList("chunks.ignored-worlds")) {
+            if (world != null && !world.isBlank()) {
+                ignored.add(world.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+
+        EnumSet<EntityCategory> targets = EnumSet.noneOf(EntityCategory.class);
+        if (cfg.getBoolean("entities.hide.monsters", true)) targets.add(EntityCategory.MONSTER);
+        if (cfg.getBoolean("entities.hide.animals", false)) targets.add(EntityCategory.ANIMAL);
+        if (cfg.getBoolean("entities.hide.items", true)) targets.add(EntityCategory.ITEM);
+        if (cfg.getBoolean("entities.hide.misc", true)) targets.add(EntityCategory.MISC);
+
+        return new VeilConfig(
+                cfg.getBoolean("chunks.enabled", true),
+                clamp(cfg.getInt("chunks.depth-allowance", 4), 0, 64, "chunks.depth-allowance", log),
+                cfg.getBoolean("chunks.hide-tile-entities", true),
+                Set.copyOf(ignored),
+                material(cfg.getString("chunks.filler.upper", "STONE"), "STONE", log),
+                material(cfg.getString("chunks.filler.lower", "DEEPSLATE"), "DEEPSLATE", log),
+                cfg.getInt("chunks.filler.lower-y", 0),
+                material(cfg.getString("chunks.filler.nether", "NETHERRACK"), "NETHERRACK", log),
+                material(cfg.getString("chunks.filler.end", "END_STONE"), "END_STONE", log),
+                cfg.getBoolean("chunks.nether.enabled", false),
+                cfg.getInt("chunks.nether.fixed-top-y", -1),
+                cfg.getBoolean("chunks.end.enabled", true),
+                clamp(cfg.getInt("chunks.cache.size", 4096), 64, 200_000, "chunks.cache.size", log),
+                clamp(cfg.getInt("chunks.cache.ttl-seconds", 120), 1, 86_400, "chunks.cache.ttl-seconds", log),
+                cfg.getBoolean("blocks.rewrite-updates", true),
+                cfg.getBoolean("reveal.enabled", true),
+                clamp(cfg.getInt("reveal.dig-radius", 3), 0, 16, "reveal.dig-radius", log),
+                clamp(cfg.getInt("reveal.ambient-radius", 3), 0, 16, "reveal.ambient-radius", log),
+                clamp(cfg.getInt("reveal.ambient-interval-ticks", 10), 1, 200, "reveal.ambient-interval-ticks", log),
+                clamp(cfg.getInt("reveal.ttl-seconds", 300), 5, 86_400, "reveal.ttl-seconds", log),
+                clamp(cfg.getInt("reveal.max-positions", 8192), 256, 1_000_000, "reveal.max-positions", log),
+                cfg.getBoolean("entities.enabled", true),
+                clamp(cfg.getInt("entities.interval-ticks", 2), 1, 100, "entities.interval-ticks", log),
+                clamp(cfg.getInt("entities.max-distance", 64), 8, 128, "entities.max-distance", log),
+                clamp(cfg.getInt("entities.checks-per-tick", 400), 10, 20_000, "entities.checks-per-tick", log),
+                cfg.getBoolean("entities.line-of-sight", true),
+                Set.copyOf(targets),
+                cfg.getBoolean("debug", false)
+        );
+    }
+
+    private static int clamp(int value, int min, int max, String path, Logger log) {
+        if (value < min || value > max) {
+            int fixed = Math.min(max, Math.max(min, value));
+            log.warning("config.yml: " + path + " = " + value + " is out of range, using " + fixed);
+            return fixed;
+        }
+        return value;
+    }
+
+    private static String material(String value, String fallback, Logger log) {
+        String name = value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
+        if (name.isEmpty() || org.bukkit.Material.matchMaterial(name) == null) {
+            log.warning("config.yml: unknown block '" + value + "', using " + fallback);
+            return fallback;
+        }
+        return name;
+    }
+}

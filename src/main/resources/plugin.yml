@@ -1,0 +1,20 @@
+name: AtlanticaVeil
+version: "${version}"
+main: com.atlantica.veil.AtlanticaVeil
+description: Hides caves, underground bases, ores, containers and unseen entities from clients.
+author: Atlantica
+website: https://github.com/Atlanticaproject/AtlanticaVeil
+api-version: '26.3'
+depend: [packetevents]
+commands:
+  veil:
+    description: AtlanticaVeil administration
+    usage: /veil <status|stats|reload>
+    permission: veil.command
+permissions:
+  veil.command:
+    description: Allows use of /veil
+    default: true
+  veil.admin:
+    description: Allows /veil reload and stats
+    default: op

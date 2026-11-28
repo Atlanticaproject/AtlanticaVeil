@@ -1,0 +1,72 @@
+# AtlanticaVeil
+#
+# Everything below a chunk column's terrain surface (minus depth-allowance) is
+# replaced with solid filler before the chunk is sent to the client, so caves,
+# underground bases, ores, chests and spawners simply do not exist client-side.
+# Mining reveals a small bubble around the player, and entities the player
+# cannot see are removed from their client.
+
+chunks:
+  enabled: true
+  # How many blocks below the terrain surface stay untouched. Raise this if you
+  # dig near the surface often.
+  depth-allowance: 4
+  # Drop chest / sign / spawner data that sits below the masked line.
+  hide-tile-entities: true
+  # Worlds that are never masked.
+  ignored-worlds: []
+
+  filler:
+    upper: STONE
+    lower: DEEPSLATE
+    # Blocks below this Y use the lower filler.
+    lower-y: 0
+    nether: NETHERRACK
+    end: END_STONE
+
+  nether:
+    # The nether has no usable surface (the ceiling is the heightmap), so this
+    # only works with a fixed mask height.
+    enabled: false
+    # Every block at or below this Y becomes netherrack. -1 disables.
+    fixed-top-y: -1
+
+  end:
+    enabled: true
+
+  cache:
+    # Cached per-chunk surface data (256 ints + tile entities each).
+    size: 4096
+    ttl-seconds: 120
+
+blocks:
+  # Rewrite single block updates that would otherwise leak masked blocks.
+  rewrite-updates: true
+
+reveal:
+  # Keep mining playable: blocks around a dig or around an underground player
+  # are sent with their real state.
+  enabled: true
+  dig-radius: 3
+  ambient-radius: 3
+  ambient-interval-ticks: 10
+  ttl-seconds: 300
+  max-positions: 8192
+
+entities:
+  # Entities the player cannot see are hidden with the server-side entity
+  # tracking API, so they never reach the client at all.
+  enabled: true
+  interval-ticks: 2
+  max-distance: 64
+  # Global budget for visibility checks per tick.
+  checks-per-tick: 400
+  line-of-sight: true
+  hide:
+    monsters: true
+    animals: false
+    items: true
+    misc: true
+
+# Log per-packet decisions. Very noisy, keep off.
+debug: false
