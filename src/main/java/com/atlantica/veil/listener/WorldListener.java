@@ -30,7 +30,9 @@ public final class WorldListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkUnload(ChunkUnloadEvent event) {
-        plugin.surfaces().invalidate(event.getWorld().getUID(), event.getChunk().getX(), event.getChunk().getZ());
+        // Remove, do not just invalidate: a tombstone per visited chunk is what
+        // made the surface cache grow without bound on long uptimes.
+        plugin.surfaces().remove(event.getWorld().getUID(), event.getChunk().getX(), event.getChunk().getZ());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

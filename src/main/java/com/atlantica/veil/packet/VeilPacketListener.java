@@ -2,8 +2,10 @@ package com.atlantica.veil.packet;
 
 import com.atlantica.veil.AtlanticaVeil;
 import com.atlantica.veil.mask.ChunkMasker;
+import com.atlantica.veil.mask.ChunkPacketValidator;
 import com.atlantica.veil.mask.ChunkSurface;
 import com.atlantica.veil.mask.MaskSettings;
+import com.atlantica.veil.mask.SafeChunkFactory;
 import com.atlantica.veil.mask.SurfaceCache;
 import com.atlantica.veil.world.WorldInfo;
 import com.github.retrooper.packetevents.event.PacketListener;
@@ -44,7 +46,11 @@ import java.util.logging.Level;
  */
 public final class VeilPacketListener implements PacketListener {
 
+    private static final long FALLBACK_LOG_TTL_MILLIS = 60_000L;
+    private static final int FALLBACK_LOG_REASONS = 32;
+
     private final AtlanticaVeil plugin;
+    private final ReasonThrottle fallbackLogged = new ReasonThrottle(FALLBACK_LOG_TTL_MILLIS, FALLBACK_LOG_REASONS);
 
     private VeilPacketListener(AtlanticaVeil plugin) {
         this.plugin = plugin;
@@ -106,8 +112,35 @@ public final class VeilPacketListener implements PacketListener {
         }
 
         long started = System.nanoTime();
-        wrapper.setColumn(ChunkMasker.apply(
-                column, surface, info.settings(), plugin.config().hideTileEntities()));
+        Column masked = ChunkMasker.apply(
+                column, surface, info.settings(), plugin.config().hideTileEntities());
+
+        ChunkPacketValidator.Result check = ChunkPacketValidator.validate(masked, info.settings());
+        if (!check.valid()) {
+            if (fallbackLogged.allow(check.summary(), System.currentTimeMillis())) {
+                plugin.getLogger().log(Level.SEVERE, "Invalid masked chunk " + column.getX() + "," + column.getZ()
+                        + " in " + info.name() + ": " + check.summary() + " - using "
+                        + plugin.config().chunkFallback() + " fallback");
+            }
+            plugin.dirty().submit(info, column.getX(), column.getZ());
+            plugin.stats().chunksFallback.increment();
+            if ("original".equals(plugin.config().chunkFallback())) {
+                wrapper.setColumn(column);
+                event.markForReEncode(true);
+                plugin.stats().chunksMasked.increment();
+                return;
+            }
+            try {
+                masked = SafeChunkFactory.solid(column, info.settings());
+            } catch (Throwable throwable) {
+                plugin.getLogger().log(Level.SEVERE, "Safe chunk fallback failed for "
+                        + column.getX() + "," + column.getZ(), throwable);
+                event.setCancelled(true);
+                return;
+            }
+        }
+
+        wrapper.setColumn(masked);
         event.markForReEncode(true);
         plugin.stats().chunksMasked.increment();
         plugin.stats().chunkNanos.add(System.nanoTime() - started);
@@ -292,3 +325,4 @@ public final class VeilPacketListener implements PacketListener {
         static final BlockDecision FAIL_CLOSED = new BlockDecision(true, null);
     }
 }
+

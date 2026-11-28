@@ -1,4 +1,4 @@
-# AtlanticaVeil 1.2.0
+# AtlanticaVeil 1.2.1
 # Underground masking. Packet level. Fail closed.
 
 chunks:
@@ -54,6 +54,13 @@ chunks:
     dirty-rebuild: true
     generation-check: true
 
+# What to send if a masked chunk fails validation:
+# solid    - valid solid column, player stays online (default, safe)
+# original - unmasked column, diagnostic only (requires debug: true, leaks)
+# disconnect is never accepted; it is treated as solid.
+chunk:
+  fallback: solid
+
 blocks:
   rewrite-updates: true
 
@@ -71,6 +78,10 @@ entities:
   interval-ticks: 2
   max-distance: 64
   checks-per-tick: 400
+  # Moving players are the expensive case. A verdict is reused while viewer and
+  # target stay in the same chunk/section and is recomputed otherwise.
+  player-checks-per-tick: 128
+  visibility-cache-ticks: 5
   line-of-sight: true
 
   # Safety-critical packet filtering for spawn/metadata/equipment.
@@ -87,3 +98,4 @@ entities:
 
 # Admin-only diagnostics. Keep false on production servers.
 debug: false
+

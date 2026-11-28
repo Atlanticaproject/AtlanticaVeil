@@ -17,9 +17,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.StringJoiner;
 
+/**
+ * {@code /veil} and {@code /veil status} need {@code veil.command} (default
+ * true). Everything that exposes counters or changes the server — stats,
+ * reload, debug — needs {@code veil.admin} (default op). A sender without the
+ * required permission gets the same generic unknown-command reply as an
+ * unknown subcommand, so the command list cannot be probed.
+ */
 public final class VeilCommand implements CommandExecutor, TabCompleter {
 
-    private static final List<String> SUBCOMMANDS = List.of("status", "stats", "reload", "debug");
+    private static final List<String> SUBCOMMANDS = List.of("status", "stats", "reload", "debug", "help");
+    private static final String UNKNOWN = "Неизвестная команда. Используй /veil help.";
 
     private final AtlanticaVeil plugin;
 
@@ -30,50 +38,57 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
         String sub = args.length == 0 ? "status" : args[0].toLowerCase(Locale.ROOT);
+        boolean admin = sender.hasPermission("veil.admin");
+        if (!sender.hasPermission("veil.command") || (!admin && !sub.equals("status") && !sub.equals("help"))) {
+            sender.sendMessage(Component.text(UNKNOWN, NamedTextColor.RED));
+            return true;
+        }
         return switch (sub) {
             case "status" -> {
                 status(sender);
                 yield true;
             }
             case "stats" -> {
-                if (admin(sender)) {
-                    stats(sender);
-                }
+                stats(sender);
                 yield true;
             }
             case "reload" -> {
-                if (admin(sender)) {
-                    plugin.reload();
-                    sender.sendMessage(Component.text("AtlanticaVeil reloaded.", NamedTextColor.GREEN));
+                boolean started = plugin.reloadAsync(success -> sender.sendMessage(Component.text(
+                        success ? "Configuration reloaded." : "Configuration reload failed.",
+                        success ? NamedTextColor.GREEN : NamedTextColor.RED)));
+                if (!started) {
+                    sender.sendMessage(Component.text("Reload was not started: it is already running or config.yml is missing.",
+                            NamedTextColor.YELLOW));
                 }
                 yield true;
             }
             case "debug" -> {
-                if (admin(sender)) {
-                    boolean debug = plugin.toggleDebug();
-                    sender.sendMessage(Component.text("Debug logging " + (debug ? "enabled" : "disabled") + ".", NamedTextColor.GREEN));
-                }
+                boolean debug = plugin.toggleDebug();
+                sender.sendMessage(Component.text("Debug logging " + (debug ? "enabled" : "disabled") + ".", NamedTextColor.GREEN));
+                yield true;
+            }
+            case "help" -> {
+                help(sender);
                 yield true;
             }
             default -> {
-                sender.sendMessage(Component.text("Usage: /veil <status|stats|reload|debug>", NamedTextColor.YELLOW));
+                sender.sendMessage(Component.text(UNKNOWN, NamedTextColor.RED));
                 yield true;
             }
         };
     }
 
-    private boolean admin(CommandSender sender) {
-        if (!sender.hasPermission("veil.admin")) {
-            sender.sendMessage(Component.text("No permission.", NamedTextColor.RED));
-            return false;
-        }
-        return true;
+    private void help(CommandSender sender) {
+        String usage = sender.hasPermission("veil.admin")
+                ? "Usage: /veil <status|stats|reload|debug|help>"
+                : "Usage: /veil <status|help>";
+        sender.sendMessage(Component.text(usage, NamedTextColor.YELLOW));
     }
 
     private void status(CommandSender sender) {
         var config = plugin.config();
         long masked = plugin.worlds().all().stream().filter(WorldInfo::masked).count();
-        sender.sendMessage(Component.text("AtlanticaVeil " + plugin.getPluginMeta().getVersion(), NamedTextColor.AQUA));
+        sender.sendMessage(Component.text("Status", NamedTextColor.AQUA));
         sender.sendMessage(line("platform", Platform.describe() + ", " + plugin.ticker().mode()));
         sender.sendMessage(line("chunks", config.maskChunks() + " (" + masked + " worlds, depth " + config.depthAllowance() + ")"));
         sender.sendMessage(line("reveal", config.revealEnabled() + " (dig " + config.digRadius() + ", ambient " + config.ambientRadius() + ")"));
@@ -90,11 +105,12 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
         long nanos = stats.chunkNanos.sum();
         double micros = chunks == 0 ? 0.0 : (nanos / 1_000.0) / chunks;
 
-        sender.sendMessage(Component.text("AtlanticaVeil stats", NamedTextColor.AQUA));
+        sender.sendMessage(Component.text("Stats", NamedTextColor.AQUA));
         sender.sendMessage(line("chunks masked", chunks + " (" + String.format(Locale.ROOT, "%.1f", micros) + " us avg)"));
         sender.sendMessage(line("chunks unchanged", String.valueOf(stats.chunksSkipped.sum())));
+        sender.sendMessage(line("chunks fallback", String.valueOf(stats.chunksFallback.sum())));
         sender.sendMessage(line("surfaces async", stats.surfacesAsync.sum() + " / sync " + stats.surfacesSync.sum()
-                + " / dropped " + stats.surfacesDropped.sum()));
+                + " / dropped " + stats.surfacesDropped.sum() + " / retried " + stats.surfacesRetried.sum()));
         sender.sendMessage(line("block updates", stats.blockUpdates.sum() + " / multi " + stats.multiBlockUpdates.sum()));
         sender.sendMessage(line("block entities", String.valueOf(stats.blockEntities.sum())));
         sender.sendMessage(line("reveal blocks sent", String.valueOf(stats.revealBlocks.sum())));
@@ -118,13 +134,14 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public @Nullable List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
-        if (args.length != 1) {
+        if (args.length != 1 || !sender.hasPermission("veil.command")) {
             return List.of();
         }
+        boolean admin = sender.hasPermission("veil.admin");
         String prefix = args[0].toLowerCase(Locale.ROOT);
         return SUBCOMMANDS.stream()
+                .filter(sub -> admin || sub.equals("status") || sub.equals("help"))
                 .filter(sub -> sub.startsWith(prefix))
-                .filter(sub -> sub.equals("status") || sender.hasPermission("veil.admin"))
                 .toList();
     }
 }

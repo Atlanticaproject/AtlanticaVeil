@@ -22,6 +22,7 @@ public record VeilConfig(
         boolean maskChunks,
         int depthAllowance,
         boolean hideTileEntities,
+        String chunkFallback,
         Set<String> ignoredWorlds,
         String fillerUpper,
         String fillerLower,
@@ -46,6 +47,8 @@ public record VeilConfig(
         int entityIntervalTicks,
         double entityDistance,
         int entityChecksPerTick,
+        int playerChecksPerTick,
+        int entityCacheTicks,
         boolean entityLineOfSight,
         Set<EntityCategory> entityTargets,
         boolean entityPacketLevel,
@@ -94,6 +97,7 @@ public record VeilConfig(
                 cfg.getBoolean("chunks.enabled", true),
                 clamp(cfg.getInt("chunks.depth-allowance", 0), 0, 64, "chunks.depth-allowance", log),
                 cfg.getBoolean("chunks.hide-tile-entities", true),
+                chunkFallback(cfg, log),
                 Set.copyOf(ignored),
                 material(cfg.getString("chunks.filler.upper", "STONE"), "STONE", log),
                 material(cfg.getString("chunks.filler.lower", "DEEPSLATE"), "DEEPSLATE", log),
@@ -118,6 +122,8 @@ public record VeilConfig(
                 clamp(cfg.getInt("entities.interval-ticks", 2), 1, 100, "entities.interval-ticks", log),
                 clamp(cfg.getInt("entities.max-distance", 64), 8, 128, "entities.max-distance", log),
                 clamp(cfg.getInt("entities.checks-per-tick", 400), 10, 20_000, "entities.checks-per-tick", log),
+                clamp(cfg.getInt("entities.player-checks-per-tick", 128), 1, 2048, "entities.player-checks-per-tick", log),
+                clamp(cfg.getInt("entities.visibility-cache-ticks", 5), 1, 40, "entities.visibility-cache-ticks", log),
                 cfg.getBoolean("entities.line-of-sight", true),
                 Set.copyOf(targets),
                 true,
@@ -140,6 +146,32 @@ public record VeilConfig(
             return true;
         }
         return false;
+    }
+
+    /**
+     * Fallback when a masked chunk fails validation. {@code solid} keeps the
+     * client online. {@code original} leaks the unmasked chunk, so it is only
+     * allowed together with debug; {@code disconnect} is never accepted.
+     */
+    private static String chunkFallback(FileConfiguration cfg, Logger log) {
+        String value = cfg.getString("chunk.fallback", "solid");
+        String fallback = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+        if (fallback.equals("disconnect")) {
+            log.warning("config.yml: chunk.fallback 'disconnect' is unsafe, using 'solid'");
+            return "solid";
+        }
+        if (fallback.equals("original")) {
+            if (cfg.getBoolean("debug", false)) {
+                log.warning("config.yml: chunk.fallback 'original' is diagnostic only and can leak hidden blocks");
+                return "original";
+            }
+            log.warning("config.yml: chunk.fallback 'original' requires debug: true, using 'solid'");
+            return "solid";
+        }
+        if (!fallback.equals("solid")) {
+            log.warning("config.yml: unknown chunk.fallback '" + value + "', using 'solid'");
+        }
+        return "solid";
     }
 
     private static void force(FileConfiguration cfg, Logger log, String path, boolean expected) {

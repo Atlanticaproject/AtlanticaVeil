@@ -21,13 +21,19 @@ import com.atlantica.veil.world.WorldRegistry;
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.event.PacketListenerCommon;
 import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import org.bukkit.Bukkit;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.logging.Level;
 
 /**
  * Hides everything a player is not supposed to see: caves, underground bases,
@@ -45,17 +51,23 @@ public final class AtlanticaVeil extends JavaPlugin {
     private WorldRegistry worlds;
     private SessionRegistry sessions;
     private SurfaceCache surfaces;
-    private SurfaceWarmer warmer;
+    private volatile SurfaceWarmer warmer;
     private DirtyChunkQueue dirty;
     private RevealService reveals;
     private VisibilityService visibility;
     private PlayerTicker ticker;
     private PacketListenerCommon packetListener;
+    private ScheduledTask sessionDrainTask;
     private volatile boolean debugOverride;
+    private final AtomicBoolean reloading = new AtomicBoolean();
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        // Always re-read from disk: /veil reload swaps the immutable snapshot
+        // without touching the live FileConfiguration, so a re-enable of the same
+        // instance would otherwise migrate a stale copy.
+        reloadConfig();
         migrateConfig();
         config = VeilConfig.load(getConfig(), getLogger());
         stats = new Stats();
@@ -87,7 +99,8 @@ public final class AtlanticaVeil extends JavaPlugin {
         // Registration retry for sessions that hit the packet path before the
         // join event was processed. Global region scheduler exists on Paper,
         // Folia and Leaf and never touches a world thread.
-        getServer().getGlobalRegionScheduler().runAtFixedRate(this, task -> sessions.drainPending(), 20L, 20L);
+        sessionDrainTask = getServer().getGlobalRegionScheduler()
+                .runAtFixedRate(this, task -> sessions.drainPending(), 20L, 20L);
 
         for (Player player : getServer().getOnlinePlayers()) {
             sessions.join(player);
@@ -105,6 +118,10 @@ public final class AtlanticaVeil extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        if (sessionDrainTask != null) {
+            sessionDrainTask.cancel();
+            sessionDrainTask = null;
+        }
         if (ticker != null) {
             ticker.stopAll();
         }
@@ -126,9 +143,76 @@ public final class AtlanticaVeil extends JavaPlugin {
         }
     }
 
-    public void reload() {
-        reloadConfig();
-        config = VeilConfig.load(getConfig(), getLogger());
+    /**
+     * Reload without touching the disk on the calling (usually region or entity)
+     * thread: config.yml is read and parsed on the async scheduler, then applied
+     * on the global region thread by swapping the immutable config snapshot and
+     * restarting every task. Returns false when a reload is already running.
+     */
+    public boolean reloadAsync(Consumer<Boolean> result) {
+        if (!reloading.compareAndSet(false, true)) {
+            return false;
+        }
+        File file = new File(getDataFolder(), "config.yml");
+        if (!file.isFile()) {
+            reloading.set(false);
+            getLogger().warning("Config reload skipped: config.yml is missing");
+            return false;
+        }
+        try {
+            Bukkit.getAsyncScheduler().runNow(this, task -> {
+                final YamlConfiguration parsed;
+                try {
+                    parsed = YamlConfiguration.loadConfiguration(file);
+                } catch (Throwable failure) {
+                    getLogger().log(Level.WARNING, "Config reload could not read config.yml", failure);
+                    finishReload(result, false);
+                    return;
+                }
+                try {
+                    Bukkit.getGlobalRegionScheduler().run(this, next -> {
+                        if (!isEnabled()) {
+                            finishReload(result, false);
+                            return;
+                        }
+                        try {
+                            applyConfig(parsed);
+                            finishReload(result, true);
+                        } catch (Throwable failure) {
+                            getLogger().log(Level.WARNING, "Config reload could not be applied", failure);
+                            finishReload(result, false);
+                        }
+                    });
+                } catch (Throwable unsupported) {
+                    finishReload(result, false);
+                }
+            });
+        } catch (Throwable unsupported) {
+            reloading.set(false);
+            return false;
+        }
+        return true;
+    }
+
+    private void finishReload(Consumer<Boolean> result, boolean success) {
+        reloading.set(false);
+        if (result == null) {
+            return;
+        }
+        try {
+            result.accept(success);
+        } catch (Throwable failure) {
+            getLogger().log(Level.WARNING, "Reload result handler failed", failure);
+        }
+    }
+
+    /**
+     * Global region thread only. Every reader sees either the old or the new
+     * immutable {@link VeilConfig}; old tasks are cancelled before the new ones
+     * start so nothing ticks twice.
+     */
+    private void applyConfig(YamlConfiguration parsed) {
+        config = VeilConfig.load(parsed, getLogger());
         worlds.rebuild();
         surfaces.clear();
         reveals.clearAll();

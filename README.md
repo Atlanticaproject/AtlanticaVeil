@@ -8,7 +8,44 @@ the terrain.
 - Paper / Folia / Leaf 26.3
 - Java 25
 - PacketEvents 2.14.0 (required)
-- Version 1.2.0
+- Version 1.2.1
+
+## What 1.2.1 fixes
+
+1.2.1 fixes a join crash introduced by 1.2.0 masking. The client disconnected with:
+
+```
+Internal Exception: io.netty.handler.codec.DecoderException:
+Failed to decode packet 'clientbound/minecraft:level_chunk_with_light'
+```
+
+The cause was in `ChunkMasker.with`. A modern 26.3 column has heightmaps and no
+legacy biome array, but `Column#getBiomeDataInts()` still returns a non-null array.
+The rebuild code therefore chose the legacy `Column(..., NBTCompound heightmaps,
+int[] biomes)` constructor, which sets `hasBiomeData = true`. On write, PacketEvents
+appends a 256-byte biome array that the 1.18+ chunk packet does not have. Every
+following field (tile entities, light) is read from the wrong offset and the client
+drops the connection.
+
+The fix rebuilds the column with the heightmap-map constructor and never mixes
+heightmaps with a legacy biome array. On top of that:
+
+- `SectionFactory` builds every changed section as a complete 4096-state palette
+  (`solid`, `empty`, `filled`) and recounts `blockCount`/`fluidCount` instead of
+  relying on `Chunk_v1_18.set`, which miscounts on a singleton palette.
+- Null sections are materialised as valid air sections, so the writer never hits a
+  null section.
+- `ChunkPacketValidator` checks the masked column before it is sent: section count,
+  palettes, storage, state ids, heightmaps, biome palette, block counts and tile
+  entity coordinates.
+- If validation still fails, the chunk is replaced by `SafeChunkFactory.solid`, a
+  fully valid solid column, and a rebuild is queued. `chunk.fallback: original`
+  exists only for diagnostics and requires `debug: true`; `disconnect` is never
+  accepted. An invalid packet is never sent.
+- `/veil reload` parses `config.yml` off the main thread and applies it on the global
+  region thread; concurrent reload requests are rejected instead of racing.
+- Entity visibility uses a per-player check budget and a short verdict cache, and
+  repeated warnings are throttled per reason instead of growing a set of chunk keys.
 
 ## What 1.2.0 fixes
 
@@ -67,6 +104,7 @@ is queued; the client never gets a fallback "send it as is" path.
 | Key | Default | Meaning |
 |---|---|---|
 | `chunks.enabled` | `true` | Master switch for chunk masking. |
+| `chunk.fallback` | `solid` | Sent if a masked chunk fails validation: `solid` (safe), `original` (debug only), `disconnect` (rejected). |
 | `chunks.depth-allowance` | `0` | Real blocks kept below the surface, `0..64`. |
 | `chunks.surface.ignore-fluids` | `true` | Water/lava are never a surface. Safety-critical. |
 | `chunks.surface.ignore-decoration` | `true` | Leaves, logs, plants, thin snow are never a surface. Safety-critical. |
@@ -160,14 +198,18 @@ PLHide: allow `/veil` and `/veil status` for the default group, block
 ./gradlew build
 ```
 
-30 unit tests cover the surface classifier (water, lava, ice, leaves, logs, kelp,
+60 unit tests cover the surface classifier (water, lava, ice, leaves, logs, kelp,
 seagrass, snow, air, solid terrain), the mask formula (depth 0/1/4, surface at
 `minY`, fixed Nether, End), the masker (missing/empty sections, full/partial
 sections, lower-y boundary, negative Y, deep copy, no input mutation, ocean water
 preservation, buried chest/spawner and tile-entity removal), cache generations and
-TTL, and session registration.
+TTL, session registration, the section factory (solid/empty/filled palette, counts,
+fluid counts, invalid state ids, modern wire round-trip), the chunk packet validator
+(null section, wrong section count, empty heightmaps, out-of-world tile entity,
+unknown state id, invalid block count), the safe solid fallback, config parsing and
+log throttling.
 
-The jar is `build/libs/AtlanticaVeil-1.2.0.jar`.
+The jar is `build/libs/AtlanticaVeil-1.2.1.jar`.
 
 ## Limits
 

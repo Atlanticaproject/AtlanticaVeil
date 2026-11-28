@@ -14,10 +14,12 @@ import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Decides which entities and players a client may know about and keeps a
@@ -27,23 +29,46 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ul>
  *   <li>the entity id set is consulted on netty for every spawn, metadata,
  *   equipment, teleport and velocity packet, so a hidden entity is never sent
- *   even once;</li>
+ *   even once. The set is published as an immutable snapshot, so a netty read
+ *   never observes a mutation;</li>
  *   <li>{@link Player#hideEntity} is used as a fallback so the server tracker
  *   stops sending updates as well.</li>
  * </ul>
  *
- * <p>World reads only happen on the tick thread that owns the viewer. The
- * surface cache is the only shared state read by both layers.</p>
+ * <p>World reads only happen on the tick thread that owns the viewer. Visibility
+ * verdicts are cached per viewer/target and only re-evaluated when the viewer or
+ * the target changes chunk or section, or when the TTL expires; the per-tick
+ * work is capped by {@code entities.player-checks-per-tick} and
+ * {@code entities.checks-per-tick}. Without that, N players cost O(N^2) ray
+ * casts every tick.</p>
  */
 public final class VisibilityService {
 
     private static final double SAMPLE_STEP = 0.5;
+    private static final long VERDICT_SWEEP_MILLIS = 5_000L;
+    private static final int MAX_VERDICTS = 65_536;
+
+    private record ViewKey(UUID viewer, UUID target) {
+    }
+
+    private record Verdict(
+            UUID worldId,
+            boolean visible,
+            long viewerChunk,
+            int viewerSection,
+            long targetChunk,
+            int targetSection,
+            long expiresAt
+    ) {
+    }
 
     private final AtlanticaVeil plugin;
     private final Stats stats;
     private final Map<UUID, Set<Integer>> hiddenIds = new ConcurrentHashMap<>();
     private final Map<UUID, Map<UUID, Entity>> hidden = new ConcurrentHashMap<>();
     private final Map<UUID, Long> nextCheck = new ConcurrentHashMap<>();
+    private final Map<ViewKey, Verdict> verdicts = new ConcurrentHashMap<>();
+    private final AtomicLong nextVerdictSweep = new AtomicLong();
 
     public VisibilityService(AtlanticaVeil plugin, Stats stats) {
         this.plugin = plugin;
@@ -51,7 +76,7 @@ public final class VisibilityService {
     }
 
     /**
-     * Netty safe: no Bukkit calls, only a concurrent set lookup.
+     * Netty safe: no Bukkit calls, only an immutable set snapshot lookup.
      */
     public boolean packetHidden(UUID viewer, int entityId) {
         Set<Integer> ids = hiddenIds.get(viewer);
@@ -77,41 +102,51 @@ public final class VisibilityService {
         if (info == null || !info.masked()) {
             return;
         }
+        long now = System.currentTimeMillis();
+        sweepVerdicts(now);
 
         // Players are cheap to compare and are the worst ESP target, so they are
-        // re-evaluated every tick; mobs and items use the configured interval.
-        scanPlayers(player, info);
+        // re-evaluated every tick; the verdict cache keeps a still player cheap.
+        scanPlayers(player, info, now);
 
         UUID id = player.getUniqueId();
-        long now = player.getTicksLived();
+        long ticks = player.getTicksLived();
         Long next = nextCheck.get(id);
-        if (next != null && now < next) {
+        if (next != null && ticks < next) {
             return;
         }
-        nextCheck.put(id, now + config.entityIntervalTicks());
-        scan(player, info, config.entityChecksPerTick());
+        nextCheck.put(id, ticks + config.entityIntervalTicks());
+        scan(player, info, config.entityChecksPerTick(), now);
     }
 
-    private void scanPlayers(Player viewer, WorldInfo info) {
+    private void scanPlayers(Player viewer, WorldInfo info, long now) {
         if (!plugin.config().hides(EntityCategory.PLAYER)) {
             return;
         }
+        int[] budget = {plugin.config().playerChecksPerTick()};
+        Location viewerLocation = viewer.getLocation();
         for (Player target : viewer.getWorld().getPlayers()) {
             if (target == viewer || target.isDead()) {
                 continue;
             }
-            update(viewer, target, isVisible(viewer, target, info));
+            Boolean visible = evaluate(viewer, target, info, viewerLocation, now, budget);
+            if (visible != null) {
+                update(viewer, target, visible);
+            }
         }
+        stats.entityChecks.add(plugin.config().playerChecksPerTick() - budget[0]);
     }
 
-    private void scan(Player player, WorldInfo info, int budget) {
+    private void scan(Player player, WorldInfo info, int budget, long now) {
         World world = player.getWorld();
         double radius = plugin.config().entityDistance();
         Collection<Entity> nearby = world.getNearbyEntities(player.getLocation(), radius, radius, radius, entity -> entity != player);
+        int[] remaining = {budget};
         int used = 0;
+        Location viewerLocation = player.getLocation();
 
         for (Entity entity : nearby) {
-            if (used >= budget) {
+            if (remaining[0] <= 0) {
                 break;
             }
             if (!entity.isValid() || entity.isDead()) {
@@ -123,12 +158,80 @@ public final class VisibilityService {
             if (entity.getVehicle() == player || player.getVehicle() == entity) {
                 continue;
             }
-            used++;
-            update(player, entity, isVisible(player, entity, info));
+            int before = remaining[0];
+            Boolean visible = evaluate(player, entity, info, viewerLocation, now, remaining);
+            if (remaining[0] < before) {
+                used++;
+            }
+            if (visible != null) {
+                update(player, entity, visible);
+            }
         }
 
         prune(player);
         stats.entityChecks.add(used);
+    }
+
+    /**
+     * Cached visibility of one target from one viewer.
+     *
+     * @return the verdict, or {@code null} when the per-tick budget is exhausted
+     * and no fresh verdict exists. Callers must then leave the current state
+     * alone: the fail-closed value (hidden) is the one the viewer started with.
+     */
+    private Boolean evaluate(Player viewer, Entity entity, WorldInfo info, Location viewerLocation,
+                             long now, int[] budget) {
+        ViewKey key = new ViewKey(viewer.getUniqueId(), entity.getUniqueId());
+        Location targetLocation = entity.getLocation();
+        long viewerChunk = chunkKey(viewerLocation.getBlockX(), viewerLocation.getBlockZ());
+        int viewerSection = (viewerLocation.getBlockY() - info.minY()) >> 4;
+        long targetChunk = chunkKey(targetLocation.getBlockX(), targetLocation.getBlockZ());
+        int targetSection = (targetLocation.getBlockY() - info.minY()) >> 4;
+
+        Verdict cached = verdicts.get(key);
+        if (cached != null
+                && cached.expiresAt() > now
+                && cached.worldId().equals(info.id())
+                && cached.viewerChunk() == viewerChunk
+                && cached.viewerSection() == viewerSection
+                && cached.targetChunk() == targetChunk
+                && cached.targetSection() == targetSection) {
+            return cached.visible();
+        }
+        if (budget[0] <= 0) {
+            return null;
+        }
+        budget[0]--;
+
+        boolean visible = isVisible(viewer, entity, info);
+        verdicts.put(key, new Verdict(info.id(), visible, viewerChunk, viewerSection, targetChunk, targetSection,
+                now + plugin.config().entityCacheTicks() * 50L));
+        return visible;
+    }
+
+    private static long chunkKey(int blockX, int blockZ) {
+        return ((long) (blockX >> 4) << 32) ^ ((blockZ >> 4) & 0xFFFFFFFFL);
+    }
+
+    /**
+     * Bounded, expiring verdict cache. The sweep runs at most once per few
+     * seconds no matter how many viewers tick; a hard size bound drops the whole
+     * cache instead of growing without limit, which just means one fail-closed
+     * re-evaluation pass.
+     */
+    private void sweepVerdicts(long now) {
+        if (verdicts.size() > MAX_VERDICTS) {
+            verdicts.clear();
+            nextVerdictSweep.set(now + VERDICT_SWEEP_MILLIS);
+            return;
+        }
+        long due = nextVerdictSweep.get();
+        if (now < due) {
+            return;
+        }
+        if (nextVerdictSweep.compareAndSet(due, now + VERDICT_SWEEP_MILLIS)) {
+            verdicts.entrySet().removeIf(entry -> entry.getValue().expiresAt() <= now);
+        }
     }
 
     /**
@@ -193,7 +296,7 @@ public final class VisibilityService {
             if (session == null || !session.worldId().equals(joinedWorld)) {
                 continue;
             }
-            hiddenIds(viewer).add(entityId);
+            markHidden(viewer.getUniqueId(), entityId);
             scheduleHide(viewer, joined);
         }
     }
@@ -268,10 +371,10 @@ public final class VisibilityService {
     }
 
     private void update(Player player, Entity entity, boolean visible) {
+        UUID viewerId = player.getUniqueId();
         if (visible) {
-            Set<Integer> ids = hiddenIds(player);
-            boolean removed = ids.remove(entity.getEntityId());
-            Map<UUID, Entity> set = hidden.get(player.getUniqueId());
+            boolean removed = unmarkHidden(viewerId, entity.getEntityId());
+            Map<UUID, Entity> set = hidden.get(viewerId);
             if (set != null && set.remove(entity.getUniqueId()) != null) {
                 safeShow(player, entity);
                 stats.entitiesShown.increment();
@@ -285,12 +388,40 @@ public final class VisibilityService {
     }
 
     private void hide(Player viewer, Entity entity) {
-        hiddenIds(viewer).add(entity.getEntityId());
+        markHidden(viewer.getUniqueId(), entity.getEntityId());
         Map<UUID, Entity> set = hidden(viewer);
         if (set.putIfAbsent(entity.getUniqueId(), entity) == null) {
             scheduleHide(viewer, entity);
             stats.entitiesHidden.increment();
         }
+    }
+
+    private void markHidden(UUID viewer, int entityId) {
+        hiddenIds.compute(viewer, (key, current) -> {
+            if (current == null) {
+                return Set.of(entityId);
+            }
+            if (current.contains(entityId)) {
+                return current;
+            }
+            Set<Integer> next = new HashSet<>(current);
+            next.add(entityId);
+            return Set.copyOf(next);
+        });
+    }
+
+    private boolean unmarkHidden(UUID viewer, int entityId) {
+        boolean[] removed = {false};
+        hiddenIds.computeIfPresent(viewer, (key, current) -> {
+            if (!current.contains(entityId)) {
+                return current;
+            }
+            removed[0] = true;
+            Set<Integer> next = new HashSet<>(current);
+            next.remove(entityId);
+            return next.isEmpty() ? null : Set.copyOf(next);
+        });
+        return removed[0];
     }
 
     private void scheduleHide(Player viewer, Entity entity) {
@@ -310,19 +441,14 @@ public final class VisibilityService {
         if (set == null || set.isEmpty()) {
             return;
         }
-        Set<Integer> ids = hiddenIds(player);
         set.entrySet().removeIf(entry -> {
             Entity entity = entry.getValue();
             if (entity.isValid() && !entity.isDead()) {
                 return false;
             }
-            ids.remove(entity.getEntityId());
+            unmarkHidden(player.getUniqueId(), entity.getEntityId());
             return true;
         });
-    }
-
-    private Set<Integer> hiddenIds(Player player) {
-        return hiddenIds.computeIfAbsent(player.getUniqueId(), ignored -> ConcurrentHashMap.newKeySet());
     }
 
     private Map<UUID, Entity> hidden(Player player) {
@@ -339,9 +465,11 @@ public final class VisibilityService {
      * quit and when entering spectator mode.
      */
     public void clear(Player player) {
-        Map<UUID, Entity> set = hidden.remove(player.getUniqueId());
-        hiddenIds.remove(player.getUniqueId());
-        nextCheck.remove(player.getUniqueId());
+        UUID id = player.getUniqueId();
+        Map<UUID, Entity> set = hidden.remove(id);
+        hiddenIds.remove(id);
+        nextCheck.remove(id);
+        verdicts.keySet().removeIf(key -> key.viewer().equals(id));
         if (set == null) {
             return;
         }
@@ -361,13 +489,24 @@ public final class VisibilityService {
         }
     }
 
+    /**
+     * Reload path. {@code showEntity} belongs on the viewer's thread, so each
+     * player is cleared through their own scheduler instead of on the caller.
+     * Direct calls are only kept for shutdown, where no scheduler will run.
+     */
     public void unhideAll() {
+        boolean direct = plugin == null || !plugin.isEnabled();
         for (Player player : Bukkit.getOnlinePlayers()) {
-            clear(player);
+            if (direct) {
+                clear(player);
+                continue;
+            }
+            try {
+                player.getScheduler().run(plugin, task -> clear(player), null);
+            } catch (Throwable unsupported) {
+                // Packet filter still hides; the next join/quit clears the rest.
+            }
         }
-        hidden.clear();
-        hiddenIds.clear();
-        nextCheck.clear();
     }
 
     public int hiddenTotal() {

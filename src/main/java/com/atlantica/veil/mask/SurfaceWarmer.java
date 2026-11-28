@@ -3,6 +3,7 @@ package com.atlantica.veil.mask;
 import com.atlantica.veil.AtlanticaVeil;
 import com.atlantica.veil.stats.Stats;
 import com.atlantica.veil.world.WorldInfo;
+import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
 
@@ -21,8 +22,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * ticking. The generation captured before the snapshot is passed to
  * {@link SurfaceCache#seed}, so a worker that lost a race with a block change
  * cannot publish an outdated mask.</p>
+ *
+ * <p>The pool never runs work on the submitting thread: if the bounded queue is
+ * full the build is dropped and retried once on the owning region thread a few
+ * ticks later. A saturated pool must not turn a block event into a full chunk
+ * scan on the region thread.</p>
  */
 public final class SurfaceWarmer implements AutoCloseable {
+
+    private static final int MAX_REBUILD_ATTEMPTS = 2;
 
     private final AtlanticaVeil plugin;
     private final Stats stats;
@@ -41,7 +49,7 @@ public final class SurfaceWarmer implements AutoCloseable {
         };
         this.executor = new ThreadPoolExecutor(
                 threads, threads, 30L, TimeUnit.SECONDS,
-                new ArrayBlockingQueue<>(1024), factory, new ThreadPoolExecutor.CallerRunsPolicy());
+                new ArrayBlockingQueue<>(1024), factory, new ThreadPoolExecutor.AbortPolicy());
         this.executor.allowCoreThreadTimeOut(true);
     }
 
@@ -59,12 +67,15 @@ public final class SurfaceWarmer implements AutoCloseable {
         if (plugin.surfaces().get(info, chunk.getX(), chunk.getZ()) != null) {
             return;
         }
-        snapshotAndBuild(chunk, info);
+        buildFrom(chunk, info, 0);
     }
 
     /**
      * Rebuilds a chunk after a block change. Called from the region thread that
-     * owns the chunk, so the snapshot is always legal.
+     * owns the chunk, so the snapshot is always legal; the scan itself always
+     * runs on a worker, even when proactive warming is disabled, because a full
+     * column scan inside a block event is exactly the stall this class exists
+     * to avoid.
      */
     public void rebuild(Chunk chunk) {
         if (closed) {
@@ -74,24 +85,10 @@ public final class SurfaceWarmer implements AutoCloseable {
         if (info == null || !info.masked() || info.settings().fixed()) {
             return;
         }
-        if (!plugin.config().asyncSurfaces()) {
-            // Async is off: compute on the region thread that already owns the
-            // chunk. Doing it here is still safe and avoids a permanent
-            // fail-closed cache after the invalidation.
-            long generation = plugin.surfaces().generation(info, chunk.getX(), chunk.getZ());
-            try {
-                plugin.surfaces().seed(info, chunk.getX(), chunk.getZ(), generation,
-                        SurfaceService.fromSnapshot(chunk.getChunkSnapshot(true, false, false),
-                                info.settings(), generation));
-            } catch (Throwable failure) {
-                stats.surfacesDropped.increment();
-            }
-            return;
-        }
-        snapshotAndBuild(chunk, info);
+        buildFrom(chunk, info, 0);
     }
 
-    private void snapshotAndBuild(Chunk chunk, WorldInfo info) {
+    private void buildFrom(Chunk chunk, WorldInfo info, int attempt) {
         int chunkX = chunk.getX();
         int chunkZ = chunk.getZ();
         long generation = plugin.surfaces().generation(info, chunkX, chunkZ);
@@ -106,6 +103,30 @@ public final class SurfaceWarmer implements AutoCloseable {
             executor.execute(() -> build(info, chunkX, chunkZ, generation, snapshot));
         } catch (RejectedExecutionException rejected) {
             stats.surfacesDropped.increment();
+            retryLater(chunk, info, attempt);
+        }
+    }
+
+    /**
+     * Queue is full: ask the owning region thread to try again in a couple of
+     * ticks. Bounded by {@link #MAX_REBUILD_ATTEMPTS} so a permanently saturated
+     * pool only logs counters instead of spinning; the next block change or
+     * chunk packet schedules another rebuild anyway.
+     */
+    private void retryLater(Chunk chunk, WorldInfo info, int attempt) {
+        if (attempt >= MAX_REBUILD_ATTEMPTS || closed || !plugin.isEnabled()) {
+            return;
+        }
+        try {
+            Bukkit.getRegionScheduler().runDelayed(plugin, chunk.getWorld(), chunk.getX(), chunk.getZ(),
+                    task -> {
+                        if (!closed && plugin.isEnabled() && chunk.isLoaded()) {
+                            stats.surfacesRetried.increment();
+                            buildFrom(chunk, info, attempt + 1);
+                        }
+                    }, 2L);
+        } catch (Throwable unsupported) {
+            // No region scheduler: stay fail closed, the cache entry stays empty.
         }
     }
 

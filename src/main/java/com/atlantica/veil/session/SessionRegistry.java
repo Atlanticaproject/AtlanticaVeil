@@ -8,11 +8,9 @@ import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
 import java.util.Map;
-import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * Immutable UUID -> world snapshot used by the packet layer.
@@ -20,10 +18,14 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * <p>PacketEvents dispatches send events on netty threads. Calling
  * {@code Bukkit.getPlayer(...).getWorld()} there is unsafe under Leaf parallel
  * world ticking and Folia, so the netty path only reads this registry. Unknown
- * sessions fail closed and are queued for registration on the next global
- * tick.</p>
+ * sessions fail closed and are queued for registration, which is retried on the
+ * player's own entity scheduler: the global region thread never reads a world.</p>
  */
 public final class SessionRegistry {
+
+    /** A packet storm from a client without a session must not grow this queue. */
+    private static final int MAX_PENDING = 4096;
+    private static final int DRAIN_PER_TICK = 64;
 
     public record Session(
             UUID playerId,
@@ -36,7 +38,7 @@ public final class SessionRegistry {
     private final AtlanticaVeil plugin;
     private final Map<UUID, Session> sessions = new ConcurrentHashMap<>();
     private final Set<UUID> warned = ConcurrentHashMap.newKeySet();
-    private final Queue<UUID> pending = new ConcurrentLinkedQueue<>();
+    private final Set<UUID> pending = ConcurrentHashMap.newKeySet();
 
     public SessionRegistry(AtlanticaVeil plugin) {
         this.plugin = plugin;
@@ -88,7 +90,9 @@ public final class SessionRegistry {
      * Remembers a session that was missing on the packet path.
      */
     public void queue(UUID playerId) {
-        pending.add(playerId);
+        if (pending.size() < MAX_PENDING) {
+            pending.add(playerId);
+        }
     }
 
     public void warnOnce(UUID playerId, String message) {
@@ -98,18 +102,37 @@ public final class SessionRegistry {
     }
 
     /**
-     * Runs on the global region thread. Retries registration for players whose
-     * first packets raced the join event.
+     * Runs on the global region thread. Only the UUID is carried across; the
+     * player object is never dereferenced here, because reading its world on the
+     * global thread is illegal under Leaf PWT. Registration itself runs on the
+     * player's entity scheduler.
      */
     public void drainPending() {
-        for (int i = 0; i < 64; i++) {
-            UUID id = pending.poll();
-            if (id == null) {
+        if (plugin == null || !plugin.isEnabled()) {
+            return;
+        }
+        int drained = 0;
+        for (UUID id : pending) {
+            if (drained++ >= DRAIN_PER_TICK) {
                 return;
             }
+            pending.remove(id);
             Player player = Bukkit.getPlayer(id);
-            if (player != null && player.isOnline()) {
-                join(player);
+            if (player == null) {
+                continue;
+            }
+            try {
+                var task = player.getScheduler().run(plugin, scheduled -> {
+                    if (player.isOnline()) {
+                        join(player);
+                    }
+                }, null);
+                if (task == null && player.isOnline()) {
+                    queue(id);
+                }
+            } catch (Throwable unsupported) {
+                queue(id);
+                return;
             }
         }
     }

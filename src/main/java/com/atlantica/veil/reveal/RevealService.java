@@ -1,10 +1,8 @@
 package com.atlantica.veil.reveal;
 
 import com.atlantica.veil.AtlanticaVeil;
-import com.atlantica.veil.mask.ChunkSurface;
 import com.atlantica.veil.mask.MaskSettings;
 import com.atlantica.veil.mask.SurfaceCache;
-import com.atlantica.veil.mask.SurfaceService;
 import com.atlantica.veil.stats.Stats;
 import com.atlantica.veil.world.WorldInfo;
 import org.bukkit.FluidCollisionMode;
@@ -78,9 +76,9 @@ public final class RevealService {
         if (info == null || !info.masked()) {
             return;
         }
-        int limit = limitAt(world, info, block.getX(), block.getZ());
-        if (limit == MaskSettings.NONE || block.getY() > limit) {
-            return; // above the mask line, nothing to reveal
+        int limit = limitAt(info, block.getX(), block.getZ());
+        if (limit == MaskSettings.NONE || limit == SurfaceCache.UNKNOWN || block.getY() > limit) {
+            return; // above the mask line or not known yet, nothing to reveal
         }
         int radius = Math.min(1, plugin.config().digRadius());
         reveal(player, info, block.getX(), block.getY(), block.getZ(), radius);
@@ -101,9 +99,9 @@ public final class RevealService {
             return;
         }
         Location location = player.getLocation();
-        int limit = limitAt(world, info, location.getBlockX(), location.getBlockZ());
+        int limit = limitAt(info, location.getBlockX(), location.getBlockZ());
         UUID id = player.getUniqueId();
-        if (limit == MaskSettings.NONE || location.getY() > limit) {
+        if (limit == MaskSettings.NONE || limit == SurfaceCache.UNKNOWN || location.getY() > limit) {
             nextAmbient.remove(id);
             return;
         }
@@ -136,8 +134,8 @@ public final class RevealService {
                 }
                 int x = centerX + dx;
                 int z = centerZ + dz;
-                int limit = limitAt(world, info, x, z);
-                if (limit == MaskSettings.NONE) {
+                int limit = limitAt(info, x, z);
+                if (limit == MaskSettings.NONE || limit == SurfaceCache.UNKNOWN) {
                     continue;
                 }
                 for (int dy = -radius; dy <= radius; dy++) {
@@ -200,7 +198,10 @@ public final class RevealService {
             if (sampleDistance < 1.5) {
                 continue;
             }
-            int limit = limitAt(player.getWorld(), info, sampleX, sampleZ);
+            int limit = limitAt(info, sampleX, sampleZ);
+            if (limit == SurfaceCache.UNKNOWN) {
+                return false;
+            }
             if (limit == MaskSettings.NONE || sampleY > limit) {
                 continue;
             }
@@ -223,25 +224,17 @@ public final class RevealService {
     }
 
     /**
-     * Cache lookup with a snapshot fallback that runs on the world thread. The
-     * fallback uses the same {@link SurfaceService} algorithm as the warmer, so
-     * reveal decisions cannot disagree with the packet mask.
+     * Cache only lookup. A miss returns {@link SurfaceCache#UNKNOWN} and asks the
+     * dirty queue for an async rebuild; it never reads the world. Reveal and
+     * visibility decisions are fail closed until the rebuild lands, which costs
+     * one update, not a region thread chunk scan per dug block.
      */
-    private int limitAt(World world, WorldInfo info, int x, int z) {
+    private int limitAt(WorldInfo info, int x, int z) {
         int limit = plugin.surfaces().topAt(info, x, z);
-        if (limit != SurfaceCache.UNKNOWN) {
-            return limit;
+        if (limit == SurfaceCache.UNKNOWN) {
+            plugin.dirty().submit(info, x >> 4, z >> 4);
         }
-        int chunkX = x >> 4;
-        int chunkZ = z >> 4;
-        if (!world.isChunkLoaded(chunkX, chunkZ)) {
-            return MaskSettings.NONE;
-        }
-        long generation = plugin.surfaces().generation(info, chunkX, chunkZ);
-        ChunkSurface surface = SurfaceService.fromSnapshot(
-                world.getChunkAt(chunkX, chunkZ).getChunkSnapshot(), info.settings(), generation);
-        plugin.surfaces().seed(info, chunkX, chunkZ, generation, surface);
-        return surface.topAt(x, z);
+        return limit;
     }
 
     private void prune(ConcurrentHashMap<Long, Long> set, long now) {

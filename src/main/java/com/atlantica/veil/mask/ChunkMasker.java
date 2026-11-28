@@ -4,13 +4,10 @@ import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
 import com.github.retrooper.packetevents.protocol.world.chunk.Column;
 import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
-import com.github.retrooper.packetevents.protocol.world.chunk.impl.v_1_18.Chunk_v1_18;
-import com.github.retrooper.packetevents.protocol.world.chunk.palette.DataPalette;
-import com.github.retrooper.packetevents.protocol.world.chunk.palette.PaletteType;
-import com.github.retrooper.packetevents.protocol.world.chunk.palette.SingletonPalette;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.IntPredicate;
 
 /**
@@ -37,7 +34,28 @@ public final class ChunkMasker {
     public interface SectionAllocator {
         BaseChunk create(ClientVersion version);
 
+        default BaseChunk empty(ClientVersion version, BaseChunk biomeSource) {
+            return create(version);
+        }
+
         BaseChunk copy(ClientVersion version, BaseChunk source);
+
+        default BaseChunk copy(ClientVersion version, BaseChunk source, BaseChunk biomeSource) {
+            return copy(version, source);
+        }
+
+        /** Builds a section from 4096 states without mutating a foreign palette. */
+        default BaseChunk filled(ClientVersion version, int[] states, BaseChunk biomeSource) {
+            BaseChunk chunk = create(version);
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        chunk.set(x, y, z, states[(y << 8) | (z << 4) | x]);
+                    }
+                }
+            }
+            return chunk;
+        }
 
         BaseChunk solid(ClientVersion version, int stateId, BaseChunk biomeSource);
     }
@@ -45,31 +63,32 @@ public final class ChunkMasker {
     public static final SectionAllocator DEFAULT_ALLOCATOR = new SectionAllocator() {
         @Override
         public BaseChunk create(ClientVersion version) {
-            return new Chunk_v1_18(version);
+            return SectionFactory.empty(version, null);
+        }
+
+        @Override
+        public BaseChunk empty(ClientVersion version, BaseChunk biomeSource) {
+            return SectionFactory.empty(version, biomeSource);
         }
 
         @Override
         public BaseChunk copy(ClientVersion version, BaseChunk source) {
-            Chunk_v1_18 copy = new Chunk_v1_18(version);
-            if (source != null) {
-                for (int y = 0; y < 16; y++) {
-                    for (int z = 0; z < 16; z++) {
-                        for (int x = 0; x < 16; x++) {
-                            copy.set(x, y, z, source.getBlockId(x, y, z));
-                        }
-                    }
-                }
-            }
-            return copy;
+            return SectionFactory.copy(version, source);
+        }
+
+        @Override
+        public BaseChunk copy(ClientVersion version, BaseChunk source, BaseChunk biomeSource) {
+            return SectionFactory.copy(version, source == null ? SectionFactory.empty(version, biomeSource) : source);
+        }
+
+        @Override
+        public BaseChunk filled(ClientVersion version, int[] states, BaseChunk biomeSource) {
+            return SectionFactory.filled(version, states, biomeSource);
         }
 
         @Override
         public BaseChunk solid(ClientVersion version, int stateId, BaseChunk biomeSource) {
-            DataPalette palette = new DataPalette(new SingletonPalette(stateId), null, PaletteType.CHUNK);
-            DataPalette biomes = biomeSource instanceof Chunk_v1_18 original
-                    ? original.getBiomeData()
-                    : null;
-            return new Chunk_v1_18(version, 4096, 0, palette, biomes);
+            return SectionFactory.solid(version, stateId, biomeSource);
         }
     };
 
@@ -120,6 +139,7 @@ public final class ChunkMasker {
 
         BaseChunk[] sections = column.getChunks();
         BaseChunk[] result = sections.clone();
+        BaseChunk biomeSource = firstSection(sections);
         int minY = settings.minY();
         int maxY = minY + settings.height() - 1;
 
@@ -130,6 +150,13 @@ public final class ChunkMasker {
                 break;
             }
             int clippedMax = Math.min(sectionMaxY, maxY);
+
+            // A full chunk must carry one section per index; the packet writer
+            // casts every entry and would throw on null. Air above the mask line
+            // still needs a valid empty section.
+            if (result[index] == null) {
+                result[index] = allocator.empty(settings.version(), biomeSource);
+            }
 
             boolean any = false;
             boolean full = true;
@@ -151,11 +178,20 @@ public final class ChunkMasker {
             }
 
             if (full && settings.fillerAt(sectionMinY) == settings.fillerAt(clippedMax)) {
-                result[index] = allocator.solid(settings.version(), settings.fillerAt(sectionMinY), sections[index]);
+                result[index] = allocator.solid(settings.version(), settings.fillerAt(sectionMinY), biomeSource);
                 continue;
             }
 
-            BaseChunk target = allocator.copy(settings.version(), sections[index]);
+            int[] states = new int[4096];
+            if (sections[index] != null) {
+                for (int y = 0; y < 16; y++) {
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            states[(y << 8) | (z << 4) | x] = sections[index].getBlockId(x, y, z);
+                        }
+                    }
+                }
+            }
             for (int z = 0; z < 16; z++) {
                 for (int x = 0; x < 16; x++) {
                     int limit = surface.topAtLocal(x, z);
@@ -164,35 +200,55 @@ public final class ChunkMasker {
                     }
                     int last = Math.min(limit, clippedMax);
                     for (int y = sectionMinY; y <= last; y++) {
-                        target.set(x, y - sectionMinY, z, settings.fillerAt(y));
+                        states[((y - sectionMinY) << 8) | (z << 4) | x] = settings.fillerAt(y);
                     }
                 }
             }
-            result[index] = target;
+            result[index] = allocator.filled(settings.version(), states, biomeSource);
         }
 
         return with(column, result, filterTileEntities(column.getTileEntities(), surface, hideTileEntities));
     }
 
+    private static BaseChunk firstSection(BaseChunk[] sections) {
+        for (BaseChunk section : sections) {
+            if (section != null) {
+                return section;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Rebuilds the column without changing the biome/heightmap wire flags.
+     *
+     * <p>This was the join crash: taking {@code getBiomeDataInts()} from a
+     * modern column returns a non-null default array, so the legacy
+     * {@code Column(..., NBTCompound, int[])} constructor was used and set
+     * {@code hasBiomeData = true}. The 1.18+ writer then appends a 256 byte
+     * biome array that the client does not expect and decoding desynchronises.
+     * Modern columns keep {@code hasBiomeData = false} and use the heightmap
+     * map constructor.</p>
+     */
     private static Column with(Column original, BaseChunk[] chunks, TileEntity[] tileEntities) {
         int x = original.getX();
         int z = original.getZ();
         boolean full = original.isFullChunk();
-        int[] biomes = original.getBiomeDataInts();
-        byte[] biomeBytes = original.getBiomeDataBytes();
         if (original.hasHeightMaps()) {
-            var heightmaps = original.getHeightMaps();
-            if (biomes != null) {
-                return new Column(x, z, full, chunks, tileEntities, heightmaps, biomes);
-            }
+            Map<com.github.retrooper.packetevents.protocol.world.chunk.HeightmapType, long[]> heightmaps =
+                    original.getHeightmaps();
+            return new Column(x, z, full, chunks, tileEntities, heightmaps);
+        }
+        if (original.hasBiomeData()) {
+            byte[] biomeBytes = original.getBiomeDataBytes();
             if (biomeBytes != null) {
-                return new Column(x, z, full, chunks, tileEntities, heightmaps, biomeBytes);
+                return new Column(x, z, full, chunks, tileEntities, biomeBytes);
             }
-            return new Column(x, z, full, chunks, tileEntities, original.getHeightmaps());
+            int[] biomes = original.getBiomeDataInts();
+            if (biomes != null) {
+                return new Column(x, z, full, chunks, tileEntities, biomes);
+            }
         }
-        if (biomes != null) {
-            return new Column(x, z, full, chunks, tileEntities, biomes);
-        }
-        return new Column(x, z, full, chunks, tileEntities, biomeBytes);
+        return new Column(x, z, full, chunks, tileEntities);
     }
 }

@@ -31,8 +31,9 @@ import java.util.List;
  *
  * <p>Any world change that can alter the mask line has to drop the cached
  * surface of the affected chunk, otherwise the player keeps seeing terrain that
- * no longer exists. All handlers run on the world thread, so reading the
- * heightmap here is safe even under Leaf parallel world ticking.</p>
+ * no longer exists. The invalidation is a cache operation only; the rebuild is
+ * snapshotted here (the handler runs on the region thread that owns the chunk)
+ * and scanned on a worker, never inline in the event.</p>
  */
 public final class BlockListener implements Listener {
 
@@ -118,9 +119,15 @@ public final class BlockListener implements Listener {
             return;
         }
         if (info.masked()) {
-            plugin.surfaces().invalidate(info.id(), block.getX() >> 4, block.getZ() >> 4);
-            plugin.dirty().submit(block.getWorld(), block.getX() >> 4, block.getZ() >> 4);
+            int chunkX = block.getX() >> 4;
+            int chunkZ = block.getZ() >> 4;
+            // Reveal from the surface computed before this break: it is still
+            // accurate for everything except the block that just went away, and
+            // it keeps the dig path free of chunk scans. The invalidation below
+            // then schedules an async rebuild.
             plugin.reveals().onDig(player, block);
+            plugin.surfaces().invalidate(info.id(), chunkX, chunkZ);
+            plugin.dirty().submit(block.getWorld(), chunkX, chunkZ);
         }
     }
 

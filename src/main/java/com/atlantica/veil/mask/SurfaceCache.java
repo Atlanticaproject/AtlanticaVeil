@@ -27,14 +27,24 @@ public final class SurfaceCache {
     public static final int UNKNOWN = Integer.MAX_VALUE - 1;
 
     private static final class Entry {
-        private final AtomicLong generation = new AtomicLong();
+        private final AtomicLong generation;
         private final AtomicReference<ChunkSurface> surface = new AtomicReference<>();
+
+        private Entry(long generation) {
+            this.generation = new AtomicLong(generation);
+        }
     }
 
     private final Stats stats;
     private final IntSupplier maxSize;
     private final IntSupplier ttlSeconds;
     private final Map<UUID, ConcurrentHashMap<Long, Entry>> cache = new ConcurrentHashMap<>();
+    /**
+     * Monotonic slot clock. A slot is issued a new value on creation, on
+     * invalidation and never reused, so a worker that captured the generation of
+     * a slot that was since removed cannot publish into the replacement slot.
+     */
+    private final AtomicLong slotClock = new AtomicLong();
 
     public SurfaceCache(AtlanticaVeil plugin, Stats stats) {
         this(stats, () -> plugin.config().cacheSize(), () -> plugin.config().cacheTtlSeconds());
@@ -93,7 +103,7 @@ public final class SurfaceCache {
         }
         entry.surface.set(surface);
         stats.surfacesAsync.increment();
-        evict(cache.get(world.id()));
+        evict();
         return true;
     }
 
@@ -130,9 +140,33 @@ public final class SurfaceCache {
     }
 
     public void invalidate(UUID worldId, int chunkX, int chunkZ) {
-        Entry entry = entry(worldId, chunkX, chunkZ);
-        entry.generation.incrementAndGet();
+        Map<Long, Entry> chunks = cache.get(worldId);
+        if (chunks == null) {
+            return;
+        }
+        Entry entry = chunks.get(key(chunkX, chunkZ));
+        if (entry == null) {
+            // Nothing cached, so nothing to invalidate. Creating a slot here
+            // used to leak one entry per touched chunk until the world unload.
+            return;
+        }
+        entry.generation.set(slotClock.incrementAndGet());
         entry.surface.set(null);
+    }
+
+    /**
+     * Drops a slot entirely. Called on chunk unload: keeping the slot around
+     * made the cache grow with every chunk a player ever visited.
+     */
+    public void remove(UUID worldId, int chunkX, int chunkZ) {
+        Map<Long, Entry> chunks = cache.get(worldId);
+        if (chunks == null) {
+            return;
+        }
+        chunks.remove(key(chunkX, chunkZ));
+        if (chunks.isEmpty()) {
+            cache.remove(worldId, chunks);
+        }
     }
 
     public boolean knows(WorldInfo world, int chunkX, int chunkZ) {
@@ -153,31 +187,41 @@ public final class SurfaceCache {
 
     private Entry entry(WorldInfo world, int chunkX, int chunkZ) {
         return cache.computeIfAbsent(world.id(), ignored -> new ConcurrentHashMap<>())
-                .computeIfAbsent(key(chunkX, chunkZ), ignored -> new Entry());
-    }
-
-    private Entry entry(UUID worldId, int chunkX, int chunkZ) {
-        return cache.computeIfAbsent(worldId, ignored -> new ConcurrentHashMap<>())
-                .computeIfAbsent(key(chunkX, chunkZ), ignored -> new Entry());
+                .computeIfAbsent(key(chunkX, chunkZ), ignored -> new Entry(slotClock.incrementAndGet()));
     }
 
     private boolean expired(ChunkSurface surface) {
         return System.currentTimeMillis() - surface.builtAt() > ttlSeconds.getAsInt() * 1000L;
     }
 
-    private void evict(Map<Long, Entry> chunks) {
-        if (chunks == null) {
-            return;
-        }
+    /**
+     * Boots expired and invalidated slots first, then trims the remaining slots
+     * down to the configured bound. Runs after a publish, so the cache can never
+     * grow past the limit by more than the in flight publishes.
+     */
+    private void evict() {
         int max = maxSize.getAsInt();
-        if (chunks.size() <= max) {
+        if (size() <= max) {
             return;
         }
-        int target = max - Math.max(16, max / 10);
-        var iterator = chunks.entrySet().iterator();
-        while (chunks.size() > target && iterator.hasNext()) {
-            iterator.next();
-            iterator.remove();
+        int target = Math.max(32, max - Math.max(16, max / 10));
+        for (Map<Long, Entry> chunks : cache.values()) {
+            chunks.entrySet().removeIf(candidate -> {
+                ChunkSurface surface = candidate.getValue().surface.get();
+                return surface == null || expired(surface);
+            });
+        }
+        int total = size();
+        for (Map<Long, Entry> chunks : cache.values()) {
+            if (total <= target) {
+                break;
+            }
+            var iterator = chunks.entrySet().iterator();
+            while (total > target && iterator.hasNext()) {
+                iterator.next();
+                iterator.remove();
+                total--;
+            }
         }
     }
 }

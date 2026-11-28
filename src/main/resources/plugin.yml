@@ -9,12 +9,12 @@ folia-supported: true
 depend: [packetevents]
 commands:
   veil:
-    description: AtlanticaVeil administration
-    usage: /veil <status|stats|reload|debug>
+    description: Administration
+    usage: /veil <status|stats|reload|debug|help>
     permission: veil.command
 permissions:
   veil.command:
-    description: Allows use of /veil
+    description: Allows /veil and /veil status
     default: true
   veil.admin:
     description: Allows /veil stats, reload and debug

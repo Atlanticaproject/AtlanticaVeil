@@ -212,7 +212,7 @@ class ChunkMaskerTest {
         assertEquals(MASK_TOP, surface.topAt(0, 0));
 
         Column masked = ChunkMasker.apply(sparse, surface, SETTINGS, true, ALLOCATOR);
-        for (int index = 0; index <= 7; index++) {
+        for (int index = 0; index < SECTIONS; index++) {
             assertNotNull(masked.getChunks()[index], "section " + index + " must be materialised");
         }
         assertNull(sparse.getChunks()[0], "source must not be modified");
@@ -221,6 +221,7 @@ class ChunkMaskerTest {
         assertEquals(STONE_FILLER, masked.getChunks()[4].getBlockId(0, 0, 0));     // y = 0
         assertEquals(STONE_FILLER, masked.getChunks()[7].getBlockId(0, 11, 0));    // y = 59
         assertEquals(AIR, masked.getChunks()[7].getBlockId(0, 12, 0));             // y = 60
+        assertEquals(AIR, masked.getChunks()[23].getBlockId(0, 0, 0));             // y = 304
     }
 
     @Test
@@ -262,6 +263,32 @@ class ChunkMaskerTest {
         assertEquals(sand, masked.getChunks()[6].getBlockId(0, 8, 0));         // y = 40, seabed stays
         assertEquals(water, masked.getChunks()[6].getBlockId(0, 9, 0));        // y = 41, water stays
         assertEquals(water, masked.getChunks()[7].getBlockId(0, 14, 0));       // y = 62
+    }
+
+    @Test
+    void modernColumnKeepsHeightmapModeWithoutLegacyBiomeArray() {
+        Column source = column();
+        BaseChunk[] sections = source.getChunks();
+        Column modern = new Column(0, 0, true, sections, new TileEntity[0],
+                java.util.Map.of(com.github.retrooper.packetevents.protocol.world.chunk.HeightmapType.WORLD_SURFACE,
+                        new long[36]));
+        assertTrue(modern.hasHeightMaps());
+        assertFalse(modern.hasBiomeData());
+
+        Column masked = ChunkMasker.apply(modern, surface(modern, SETTINGS), SETTINGS, true, ALLOCATOR);
+        assertTrue(masked.hasHeightMaps(), "heightmap map mode must survive masking");
+        assertFalse(masked.hasBiomeData(), "1.18+ columns must not set the legacy biome flag");
+        assertEquals(36, masked.getHeightmaps()
+                .get(com.github.retrooper.packetevents.protocol.world.chunk.HeightmapType.WORLD_SURFACE).length);
+    }
+
+    @Test
+    void legacyColumnKeepsItsBiomeArrayFlag() {
+        Column source = column();
+        assertTrue(source.hasBiomeData());
+        Column masked = ChunkMasker.apply(source, surface(source, SETTINGS), SETTINGS, true, ALLOCATOR);
+        assertTrue(masked.hasBiomeData(), "legacy columns keep their biome array");
+        assertFalse(masked.hasHeightMaps());
     }
 
     private static final class FakeTile extends TileEntity {
