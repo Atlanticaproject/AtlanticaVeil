@@ -2,8 +2,9 @@ package com.atlantica.veil.world;
 
 import com.atlantica.veil.AtlanticaVeil;
 import com.atlantica.veil.config.VeilConfig;
-import com.atlantica.veil.mask.BlockClassifier;
+import com.atlantica.veil.mask.ChunkSurface;
 import com.atlantica.veil.mask.MaskSettings;
+import com.atlantica.veil.mask.SurfaceService;
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
@@ -53,7 +54,6 @@ public final class WorldRegistry {
     private WorldInfo create(World world) {
         VeilConfig config = plugin.config();
         ClientVersion version = PacketEvents.getAPI().getServerManager().getVersion().toClientVersion();
-        BlockClassifier.version(version);
 
         String name = world.getName();
         boolean masked = config.maskChunks() && !config.ignoredWorlds().contains(name.toLowerCase(Locale.ROOT));
@@ -97,7 +97,8 @@ public final class WorldRegistry {
                 fixedTop
         );
 
-        return new WorldInfo(world.getUID(), name, minY, height, masked, settings);
+        ChunkSurface fixedSurface = settings.fixed() ? SurfaceService.fixed(settings, 0L) : null;
+        return new WorldInfo(world.getUID(), name, minY, height, masked, settings, fixedSurface);
     }
 
     private static int state(ClientVersion version, String material, com.github.retrooper.packetevents.protocol.world.states.type.StateType fallback) {

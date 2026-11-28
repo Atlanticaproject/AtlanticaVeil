@@ -1,56 +1,65 @@
-# AtlanticaVeil
-#
-# Everything below a chunk column's terrain surface (minus depth-allowance) is
-# replaced with solid filler before the chunk is sent to the client, so caves,
-# underground bases, ores, chests and spawners simply do not exist client-side.
-# Mining reveals a small bubble around the player, and entities the player
-# cannot see are removed from their client.
+# AtlanticaVeil 1.2.0
+# Underground masking. Packet level. Fail closed.
 
 chunks:
   enabled: true
-  # How many blocks below the terrain surface stay untouched. Raise this if you
-  # dig near the surface often.
-  depth-allowance: 4
-  # Drop chest / sign / spawner data that sits below the masked line.
+
+  # Blocks kept real below the surface. 0 keeps only the surface block and
+  # hides everything beneath it. Range 0..64.
+  depth-allowance: 0
+
+  # Never count water, lava, leaves, logs, plants or thin snow as a surface.
+  # These are safety-critical and are always on.
+  surface:
+    ignore-fluids: true
+    ignore-decoration: true
+    heightmap-hint: OCEAN_FLOOR
+    full-scan-fallback: true
+
+  water:
+    # Keep the real water/ice/coral/kelp above the seabed, mask below it.
+    preserve: true
+
+  sections:
+    # Create missing/empty sections instead of leaving client-side air.
+    fill-empty: true
+    # Fill a section that crosses chunks.filler.lower-y block by block.
+    boundary-per-block: true
+
   hide-tile-entities: true
-  # Worlds that are never masked.
   ignored-worlds: []
 
   filler:
     upper: STONE
     lower: DEEPSLATE
-    # Blocks below this Y use the lower filler.
     lower-y: 0
     nether: NETHERRACK
     end: END_STONE
 
   nether:
-    # The nether has no usable surface (the ceiling is the heightmap), so this
-    # only works with a fixed mask height.
     enabled: false
-    # Every block at or below this Y becomes netherrack. -1 disables.
+    # Mask everything at or below this Y with netherrack. -1 disables masking.
     fixed-top-y: -1
 
   end:
     enabled: true
 
   cache:
-    # Cached per-chunk surface data (256 ints each, shared by all players).
     size: 4096
     ttl-seconds: 120
-    # Build surface data on worker threads from chunk snapshots, so the netty
-    # thread that sends the chunk only has to swap values.
     async: true
     async-threads: 2
+    # Safety-critical: unknown surface never means "show everything".
+    fail-closed: true
+    dirty-rebuild: true
+    generation-check: true
 
 blocks:
-  # Rewrite single block updates that would otherwise leak masked blocks.
   rewrite-updates: true
 
 reveal:
-  # Keep mining playable: blocks around a dig or around an underground player
-  # are sent with their real state.
   enabled: true
+  # Only blocks with a clear line of sight are revealed.
   dig-radius: 3
   ambient-radius: 3
   ambient-interval-ticks: 10
@@ -58,20 +67,23 @@ reveal:
   max-positions: 8192
 
 entities:
-  # Entities the player cannot see are hidden with the server-side entity
-  # tracking API, so they never reach the client at all.
   enabled: true
   interval-ticks: 2
   max-distance: 64
-  # Check budget per player per tick (each player is scanned on their own
-  # world thread, so this is not a global limit).
   checks-per-tick: 400
   line-of-sight: true
+
+  # Safety-critical packet filtering for spawn/metadata/equipment.
+  packet-level: true
+  players: true
+  tile-entities: true
+  raycast: true
+
   hide:
     monsters: true
-    animals: false
+    animals: true
     items: true
     misc: true
 
-# Log per-packet decisions. Very noisy, keep off.
+# Admin-only diagnostics. Keep false on production servers.
 debug: false

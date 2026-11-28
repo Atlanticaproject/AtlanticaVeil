@@ -119,6 +119,7 @@ public final class BlockListener implements Listener {
         }
         if (info.masked()) {
             plugin.surfaces().invalidate(info.id(), block.getX() >> 4, block.getZ() >> 4);
+            plugin.dirty().submit(block.getWorld(), block.getX() >> 4, block.getZ() >> 4);
             plugin.reveals().onDig(player, block);
         }
     }
@@ -142,7 +143,10 @@ public final class BlockListener implements Listener {
     private void invalidate(World world, int x, int z) {
         WorldInfo info = plugin.worlds().info(world);
         if (info != null && info.masked()) {
-            plugin.surfaces().invalidate(info.id(), x >> 4, z >> 4);
+            int chunkX = x >> 4;
+            int chunkZ = z >> 4;
+            plugin.surfaces().invalidate(info.id(), chunkX, chunkZ);
+            plugin.dirty().submit(world, chunkX, chunkZ);
         }
     }
 }

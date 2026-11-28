@@ -1,158 +1,191 @@
 # AtlanticaVeil
 
-Серверный плагин для Paper/Leaf, который убирает из клиента всё, что игрок не должен видеть:
-пещеры, подземные базы, руды, сундуки, спавнеры, мобов и дроп за стенами. Freecam, ESP и
-X-ray-читы не помогают, потому что этих блоков и сущностей **нет в отправляемых пакетах** —
-а не «спрятаны» на клиенте.
+Server-side underground masking for Paper, Folia and Leaf. AtlanticaVeil rewrites
+outgoing chunks, block updates, block entities and entity packets so a client never
+receives caves, ores, chests, spawners, signs or players it should not see through
+the terrain.
 
-## Как это работает
+- Paper / Folia / Leaf 26.3
+- Java 25
+- PacketEvents 2.14.0 (required)
+- Version 1.2.0
 
-1. **Маскирование чанков.** При отправке чанка плагин считает поверхность каждой колонки
-   (высший твёрдый блок, деревья и листва не считаются землёй) и заменяет всё, что ниже
-   `поверхность − depth-allowance`, на камень/глубинносланец. Полностью скрытые секции 16×16×16
-   схлопываются в singleton-палитру: один блок на секцию, почти без трафика.
-2. **Скрытие tile entities.** Сундуки, таблички, спавнеры и прочие block entity ниже линии
-   маски вырезаются из пакета чанка, а их точечные обновления отменяются.
-3. **Обновления блоков.** Одиночные и мульти-обновления блоков ниже линии маски переписываются
-   на филлер, иначе копание соседа выдавало бы полости.
-4. **Reveal.** Вокруг игрока под землёй и вокруг каждого сломанного блока показывается шар
-   настоящих блоков (`reveal.*`), с TTL и лимитом позиций. Копать и строить можно нормально,
-   но за пределы пузыря freecam не видит.
-5. **Сущности.** Раз в `entities.interval-ticks` плагин проверяет мобов/предметы рядом с игроком:
-   если сущность под линией маски и игрок её не видит (проверка по замаскированному миру +
-   `hasLineOfSight`), вызывается `Player#hideEntity`. Сущность вообще не отправляется клиенту.
+## What 1.2.0 fixes
 
-Кэш поверхностей (`chunks.cache.*`) общий для всех игроков и сбрасывается при изменении блока
-и выгрузке чанка, поэтому один и тот же чанк маскируется один раз, а не для каждого игрока.
-Считается он заранее, в фоновом пуле потоков, из `ChunkSnapshot` (потокобезопасная копия чанка),
-поэтому поток отправки пакета только подменяет значения.
+1.1.0 had three classes of defects:
 
-## Потоки и платформы
+**Oceans turned to stone.** The warmer used `ChunkSnapshot#getHighestBlockYAt` and
+treated water as a surface, so the mask line was placed at the water surface and the
+seabed plus everything below it became stone. The packet path used a different
+classifier (water is not solid), so the two paths disagreed about the same column.
+1.2.0 has one classifier (`TerrainSurfaceClassifier`) and one surface builder
+(`SurfaceService`). Water, lava, ice, leaves, logs, plants and thin snow are never a
+surface. For an ocean the surface is the seabed: water, ice, coral and kelp above it
+stay real, only blocks below the seabed are replaced.
 
-Плагин рассчитан на Paper, Folia и Leaf с **parallel world ticking**, и это не «должно работать»,
-а заложено в архитектуру:
+**Remaining voids and cracks.** `ChunkMasker.apply` skipped `null` and empty
+sections, so sections that the server sent as air stayed air on the client. It also
+mutated section objects owned by the input `Column`, and it picked a single filler
+for a whole section even when that section crossed `chunks.filler.lower-y`. 1.2.0
+materialises missing sections, deep-copies every touched section, fills a
+boundary-crossing section block by block, and never mutates the input column.
 
-- **Переписывание пакетов** идёт в netty-потоках PacketEvents и трогает только неизменяемые
-  структуры (кэш поверхностей, набор раскрытых позиций). Ни одного обращения к миру оттуда нет.
-- **Вся работа с миром** (reveal, проверка сущностей, чтение heightmap) выполняется в задаче
-  `EntityScheduler` игрока — `player.getScheduler().runAtFixedRate(...)`. На Paper это главный
-  поток, на Folia — поток региона, на Leaf PWT — поток тика **этого мира**. Это единственный
-  планировщик, который корректен на всех трёх.
-- **Никаких глобальных тикеров по всем мирам.** Каждый игрок тикается в своём мире, бюджеты
-  проверок сущностей — на игрока, а не глобальные: под PWT миры тикают параллельно, и общий
-  счётчик на тик терял бы смысл и создавал гонки.
-- **Чтение чанков с чужого потока запрещено.** Под Leaf `ensureTickThread` жёстко кидает
-  исключение, а `BUFFERED`-политика чтения может заблокировать поток на дедлок. Поэтому
-  поверхность строится из `ChunkSnapshot` в воркерах, а heightmap читается только в обработчиках
-  событий блока/чанка, то есть на потоке мира.
-- Зеркальный fallback: если `EntityScheduler` недоступен (старый Paper), плагин откатывается на
-  `BukkitScheduler` и пишет об этом в лог.
+**Bases and entities visible through walls.** The old cache returned `NONE` for an
+unknown chunk and the packet path read `NONE` as "hide nothing" (fail-open). The
+packet listener also called `Bukkit.getPlayer()` and `player.getWorld()` from the
+netty thread, the ticker fell back to the global Bukkit scheduler, entities were
+hidden only after their spawn packet, and reveal ignored line of sight. 1.2.0 adds a
+`SessionRegistry` (no Bukkit world access on netty), generation-checked cache
+entries, fail-closed block/entity decisions, packet-level entity filtering, and
+line-of-sight reveals.
 
-Проверить, что всё на месте, можно командой `/veil status` — там строка `platform`
-(например, `Leaf (parallel world ticking), entity scheduler (region/world thread)`), а при
-`debug: true` плагин один раз на игрока пишет в лог имя потока, в котором тикается этот игрок.
+## How the mask line works
 
-## Требования
-
-| Компонент | Версия |
-|---|---|
-| Сервер | Paper 26.3, Leaf 26.3 (включая parallel world ticking), Folia 26.3 |
-| Java | 25 |
-| [PacketEvents](https://github.com/retrooper/packetevents) | 2.14.0+ (ставится отдельным плагином) |
-
-## Установка
-
-1. Положить `packetevents-spigot-2.14.0.jar` в `plugins/`.
-2. Положить `AtlanticaVeil-1.1.0.jar` в `plugins/`.
-3. Перезапустить сервер, настроить `plugins/AtlanticaVeil/config.yml`.
-
-## Конфигурация
-
-| Ключ | По умолчанию | Назначение |
-|---|---|---|
-| `chunks.enabled` | `true` | Маскировать чанки |
-| `chunks.depth-allowance` | `4` | Сколько блоков под поверхностью не трогать |
-| `chunks.hide-tile-entities` | `true` | Вырезать сундуки/спавнеры из чанка |
-| `chunks.ignored-worlds` | `[]` | Миры без маскировки |
-| `chunks.filler.*` | stone/deepslate | Блоки-заполнители, `lower-y` — граница слоёв |
-| `chunks.nether.enabled` | `false` | В аду нет «поверхности» (крыша = heightmap), нужен `fixed-top-y` |
-| `chunks.nether.fixed-top-y` | `-1` | Маскировать всё ниже этого Y в аду |
-| `chunks.end.enabled` | `true` | Маскировать Край |
-| `chunks.cache.size` | `4096` | Чанков в кэше поверхностей |
-| `chunks.cache.ttl-seconds` | `120` | Время жизни записи кэша |
-| `chunks.cache.async` | `true` | Считать поверхность в воркерах из `ChunkSnapshot` |
-| `chunks.cache.async-threads` | `2` | Потоков под расчёт поверхностей |
-| `blocks.rewrite-updates` | `true` | Переписывать обновления блоков |
-| `reveal.enabled` | `true` | Показывать настоящие блоки вокруг игрока/копания |
-| `reveal.dig-radius` | `3` | Радиус раскрытия при копании |
-| `reveal.ambient-radius` | `3` | Радиус раскрытия вокруг игрока под землёй |
-| `reveal.ambient-interval-ticks` | `10` | Как часто обновлять ambient-пузырь |
-| `reveal.ttl-seconds` | `300` | Время жизни раскрытой позиции |
-| `reveal.max-positions` | `8192` | Лимит раскрытых позиций на игрока |
-| `entities.enabled` | `true` | Скрывать невидимых сущностей |
-| `entities.interval-ticks` | `2` | Период проверки на игрока |
-| `entities.max-distance` | `64` | Дальность проверки |
-| `entities.checks-per-tick` | `400` | Бюджет проверок на игрока за тик |
-| `entities.line-of-sight` | `true` | Дополнительно проверять `hasLineOfSight` |
-| `entities.hide.*` | monsters/items/misc | Какие категории скрывать (животные — по желанию) |
-
-## Команды и права
-
-| Команда | Право | Что делает |
-|---|---|---|
-| `/veil` / `/veil status` | `veil.command` (все) | Состояние, кэш, счётчики |
-| `/veil stats` | `veil.admin` | Метрики: чанки, µs на чанк, entity checks |
-| `/veil reload` | `veil.admin` | Перечитать конфиг и сбросить кэши |
-
-## Производительность
-
-- Поверхность чанка считается один раз, в фоновом пуле (`chunks.cache.async-threads`), из
-  `ChunkSnapshot`; при отправке чанка работа сводится к замене полностью скрытых секций
-  (O(1) на секцию) и правке 1–3 граничных секций.
-- Если воркеры не успели (чунк только что загрузился), пакет маскируется синхронно тем же
-  алгоритмом — это запасной путь, а не штатный.
-- Проверки сущностей ограничены `entities.checks-per-tick` на игрока; каждый игрок тикается
-  в своём мире, поэтому под Leaf PWT миры не блокируют друг друга.
-- Раскрытие блоков ограничено радиусом, TTL и `max-positions`.
-- Все счётчики — `LongAdder`, без блокировок.
-- Живые цифры: `/veil stats` (µs на замаскированный чанк, async/sync поверхности, число
-  переписанных обновлений блоков, проверок и скрытий сущностей, поток тика).
-
-## Ограничения
-
-- **Ад** по умолчанию не маскируется: там нет поверхности, включайте `fixed-top-y` осознанно.
-- Звуки сущностей (шаги, писк) по-прежнему доходят — это отдельный канал, не пакеты сущностей.
-- После `/veil reload` или рестарта клиент видит старую картинку до перезахода/респавна чанков.
-- Плагин не скрывает других игроков (`entities.hide` для них нет): для этого есть
-  `hidePlayer`, и это ломает игровой процесс.
-- Leaf: parallel world ticking включается в конфиге Leaf (`async.parallel-world-ticking`),
-  сам модуль помечен у них экспериментальным. Плагин корректен и без него — но включать PWT
-  стоит так же осознанно, как любой другой экспериментальный флаг сервера.
-
-## Проверка
-
-- `gradlew build` — сборка без ошибок, `plugin.yml` проходит layout-валидатор.
-- 12 unit-тестов: расчёт линии маски, выбор филлера по Y, сохранение верхнего слоя,
-  колонки без рельефа, упаковка координат reveal.
-- Paper 26.3 (build 263) + PacketEvents 2.14.0: включается, маскирует 2 мира,
-  ошибок в логе нет.
-- Leaf 26.3 (build 39) с `async.parallel-world-ticking: true` (8 потоков):
-  `platform: Leaf (parallel world ticking), entity scheduler (region/world thread)`,
-  3 мира тикаются параллельно, `Thread failed main thread check` и исключений нет.
-- Асинхронный прогрев на Leaf под PWT: `forceload` 256 чанков → `surfaces async: 400 /
-  sync 0 / dropped 0`, 243 чанка в кэше. Снимок чанка берётся в потоке мира,
-  расчёт `top[]` — в воркерах.
-- Игровой прогон с клиентом (зайти, покопать, проверить freecam) на живом сервере
-  ещё не выполнялся — сделайте его перед продакшеном.
-
-## Сборка
-
-```bash
-./gradlew build
-# build/libs/AtlanticaVeil-1.1.0.jar
+```
+maskTop = surfaceY - chunks.depth-allowance - 1
+hidden(y) = y <= maskTop
 ```
 
-## Лицензия
+`depth-allowance: 0` keeps only the surface block. The default is 0; the old value
+`4` is migrated to `0` with a warning, because it left a four-block cave layer.
 
-MIT. Реализация написана с нуля на PacketEvents API и Bukkit API; код сторонних
-anti-xray/anti-ESP плагинов не копировался.
+The Nether uses a fixed top (`chunks.nether.fixed-top-y`), not the surface formula.
+The End uses the same formula as the Overworld with `END_STONE`. A column with no
+terrain (void world, empty column) has no mask line at all.
+
+Oceans, rivers and lakes use the seabed as their surface. Water and everything above
+the seabed are sent unchanged.
+
+Every chunk packet is masked before it is sent. If the cached surface for a chunk is
+unknown, block and block-entity updates for that chunk are cancelled and a rebuild
+is queued; the client never gets a fallback "send it as is" path.
+
+## Configuration
+
+`plugins/AtlanticaVeil/config.yml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `chunks.enabled` | `true` | Master switch for chunk masking. |
+| `chunks.depth-allowance` | `0` | Real blocks kept below the surface, `0..64`. |
+| `chunks.surface.ignore-fluids` | `true` | Water/lava are never a surface. Safety-critical. |
+| `chunks.surface.ignore-decoration` | `true` | Leaves, logs, plants, thin snow are never a surface. Safety-critical. |
+| `chunks.surface.heightmap-hint` | `OCEAN_FLOOR` | Hint only; every candidate is validated. |
+| `chunks.surface.full-scan-fallback` | `true` | Scan down to `minY` when the hint is wrong. |
+| `chunks.water.preserve` | `true` | Keep water/ice/coral/kelp above the seabed. Safety-critical. |
+| `chunks.sections.fill-empty` | `true` | Materialise missing/empty sections. Safety-critical. |
+| `chunks.sections.boundary-per-block` | `true` | Fill lower-y boundary sections per block. Safety-critical. |
+| `chunks.hide-tile-entities` | `true` | Remove tile entities below the mask line. Safety-critical. |
+| `chunks.ignored-worlds` | `[]` | Explicit world names that are not masked. |
+| `chunks.filler.upper` | `STONE` | Filler at or above `lower-y`. |
+| `chunks.filler.lower` | `DEEPSLATE` | Filler below `lower-y`. |
+| `chunks.filler.lower-y` | `0` | Boundary between the two fillers. |
+| `chunks.filler.nether` | `NETHERRACK` | Nether filler. |
+| `chunks.filler.end` | `END_STONE` | End filler. |
+| `chunks.nether.enabled` | `false` | Enable fixed-top Nether masking. |
+| `chunks.nether.fixed-top-y` | `-1` | Hide at or below this Y; `-1` disables. |
+| `chunks.end.enabled` | `true` | Mask End islands. |
+| `chunks.cache.size` | `4096` | Bounded surface cache entries. |
+| `chunks.cache.ttl-seconds` | `120` | Surface entry lifetime. |
+| `chunks.cache.async` | `true` | Build surfaces on worker threads. |
+| `chunks.cache.async-threads` | `2` | Surface workers, `1..16`. |
+| `chunks.cache.fail-closed` | `true` | Unknown surface never means "show everything". |
+| `chunks.cache.dirty-rebuild` | `true` | Invalidate and rebuild after world changes. |
+| `chunks.cache.generation-check` | `true` | Drop stale async results. |
+| `blocks.rewrite-updates` | `true` | Rewrite block changes below the mask line. |
+| `reveal.enabled` | `true` | Reveal blocks the player can actually see. |
+| `reveal.dig-radius` | `3` | Reveal bubble on break/place, bounded by line of sight. |
+| `reveal.ambient-radius` | `3` | Reveal bubble around the player. |
+| `reveal.ambient-interval-ticks` | `10` | Ambient reveal interval. |
+| `reveal.ttl-seconds` | `300` | How long a revealed position stays visible. |
+| `reveal.max-positions` | `8192` | Per-player revealed position cap. |
+| `entities.enabled` | `true` | Master switch for entity visibility. |
+| `entities.interval-ticks` | `2` | Non-player entity check interval. |
+| `entities.max-distance` | `64` | Scan radius. |
+| `entities.checks-per-tick` | `400` | Per-player entity budget. |
+| `entities.line-of-sight` | `true` | Extra `hasLineOfSight` check. |
+| `entities.packet-level` | `true` | Filter spawn/metadata/equipment packets. Safety-critical. |
+| `entities.players` | `true` | Hide players behind walls from other players. |
+| `entities.tile-entities` | `true` | Tile entity filtering. Safety-critical. |
+| `entities.raycast` | `true` | Raycast instead of trusting the mask line alone. Safety-critical. |
+| `entities.hide.monsters` | `true` | Hide monsters. |
+| `entities.hide.animals` | `true` | Hide animals. |
+| `entities.hide.items` | `true` | Hide items and experience orbs. |
+| `entities.hide.misc` | `true` | Hide armor stands, frames, displays, boats, minecarts. |
+| `debug` | `false` | Admin-only diagnostics. Keep off in production. |
+
+Safety-critical keys are forced to `true` with a warning if they are set to `false`.
+`chunks.ignored-worlds` is an explicit list; it does not disable masking globally.
+
+### Paper anti-xray
+
+Run Paper anti-xray with `engine-mode: 1`. `engine-mode: 2` replaces real blocks with
+fake ores and is incompatible with a packet-level masker. AtlanticaVeil checks
+`config/paper-world-defaults.yml` and each world's `paper-world.yml` on startup and
+logs a warning when `engine-mode: 2` is found.
+
+## Commands and permissions
+
+| Command | Permission | Default |
+|---|---|---|
+| `/veil`, `/veil status` | `veil.command` | everyone |
+| `/veil stats` | `veil.admin` | op |
+| `/veil reload` | `veil.admin` | op |
+| `/veil debug` | `veil.admin` | op |
+
+`/veil debug` toggles verbose logging for the current session. Debug logs are for
+admins; they never print chest contents.
+
+PLHide: allow `/veil` and `/veil status` for the default group, block
+`/veil stats`, `/veil reload` and `/veil debug`. LuckPerms: `veil.command=true` and
+`veil.admin=false` for default, both `true` for admins.
+
+## Folia and Leaf parallel world ticking
+
+- The packet path never touches Bukkit worlds. It reads an immutable `WorldInfo`
+  snapshot from `SessionRegistry`.
+- Per-player reveal and visibility run on the player's entity scheduler, never on
+  `Bukkit.getScheduler()`.
+- Chunk rebuilds are scheduled on the owning region scheduler.
+- Unknown sessions and unknown surfaces fail closed: the packet is cancelled and a
+  registration or rebuild is queued.
+- Verified startup on Paper 26.3, Folia 26.3-28 and Leaf 26.3-28 with parallel world
+  ticking enabled (8 threads). With no client connected there is no TPS/MSPT load
+  claim to make.
+
+## Tests
+
+```
+./gradlew test        # Windows: gradlew.bat test
+./gradlew build
+```
+
+30 unit tests cover the surface classifier (water, lava, ice, leaves, logs, kelp,
+seagrass, snow, air, solid terrain), the mask formula (depth 0/1/4, surface at
+`minY`, fixed Nether, End), the masker (missing/empty sections, full/partial
+sections, lower-y boundary, negative Y, deep copy, no input mutation, ocean water
+preservation, buried chest/spawner and tile-entity removal), cache generations and
+TTL, and session registration.
+
+The jar is `build/libs/AtlanticaVeil-1.2.0.jar`.
+
+## Limits
+
+- Mobs, items and other non-player entities are re-checked every
+  `entities.interval-ticks` (default 2); their first spawn packet is blocked, but a
+  mob that moves behind a wall can remain visible for up to two ticks. Players are
+  checked every tick.
+- Masking is a visibility layer, not a replacement for server-side permissions or
+  anti-cheat. A modified client still sees the masked world, not the real one.
+- Chunk masking costs one surface scan per chunk and one section copy per changed
+  chunk. The cache and generation checks keep it off the hot path after warm-up.
+- Reveal is deliberately conservative. If a ray is blocked, the block stays hidden.
+
+## License
+
+MIT. See `LICENSE` and `NOTICE.md`.
+
+This is a clean-room implementation. No AGPLv3 code from PlayerCulling or
+RaycastedAntiESP was copied; those projects were used only as a list of known
+attacks. RayTraceAntiXray (MIT) is credited as prior art. The source is
+<https://github.com/Atlanticaproject/AtlanticaVeil>.

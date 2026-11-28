@@ -2,17 +2,20 @@ package com.atlantica.veil;
 
 import com.atlantica.veil.command.VeilCommand;
 import com.atlantica.veil.config.VeilConfig;
-import com.atlantica.veil.entity.EntityHider;
 import com.atlantica.veil.listener.BlockListener;
 import com.atlantica.veil.listener.EntityListener;
 import com.atlantica.veil.listener.WorldListener;
+import com.atlantica.veil.mask.DirtyChunkQueue;
 import com.atlantica.veil.mask.SurfaceCache;
 import com.atlantica.veil.mask.SurfaceWarmer;
 import com.atlantica.veil.packet.VeilPacketListener;
 import com.atlantica.veil.platform.Platform;
 import com.atlantica.veil.reveal.RevealService;
+import com.atlantica.veil.server.AntiXrayCheck;
 import com.atlantica.veil.server.PlayerTicker;
+import com.atlantica.veil.session.SessionRegistry;
 import com.atlantica.veil.stats.Stats;
+import com.atlantica.veil.visibility.VisibilityService;
 import com.atlantica.veil.world.WorldInfo;
 import com.atlantica.veil.world.WorldRegistry;
 import com.github.retrooper.packetevents.PacketEvents;
@@ -21,6 +24,10 @@ import com.github.retrooper.packetevents.event.PacketListenerPriority;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 
 /**
  * Hides everything a player is not supposed to see: caves, underground bases,
@@ -36,26 +43,32 @@ public final class AtlanticaVeil extends JavaPlugin {
     private volatile VeilConfig config;
     private Stats stats;
     private WorldRegistry worlds;
+    private SessionRegistry sessions;
     private SurfaceCache surfaces;
     private SurfaceWarmer warmer;
+    private DirtyChunkQueue dirty;
     private RevealService reveals;
-    private EntityHider entities;
+    private VisibilityService visibility;
     private PlayerTicker ticker;
     private PacketListenerCommon packetListener;
+    private volatile boolean debugOverride;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        migrateConfig();
         config = VeilConfig.load(getConfig(), getLogger());
         stats = new Stats();
         worlds = new WorldRegistry(this);
+        sessions = new SessionRegistry(this);
         surfaces = new SurfaceCache(this, stats);
         warmer = new SurfaceWarmer(this, stats);
+        dirty = new DirtyChunkQueue(this);
         reveals = new RevealService(this, stats);
-        entities = new EntityHider(this, stats);
+        visibility = new VisibilityService(this, stats);
         ticker = new PlayerTicker(this);
 
-        packetListener = new VeilPacketListener(this).asAbstract(PacketListenerPriority.HIGH);
+        packetListener = VeilPacketListener.create(this).asAbstract(PacketListenerPriority.HIGH);
         PacketEvents.getAPI().getEventManager().registerListener(packetListener);
 
         var manager = getServer().getPluginManager();
@@ -71,9 +84,17 @@ public final class AtlanticaVeil extends JavaPlugin {
         command.setExecutor(executor);
         command.setTabCompleter(executor);
 
+        // Registration retry for sessions that hit the packet path before the
+        // join event was processed. Global region scheduler exists on Paper,
+        // Folia and Leaf and never touches a world thread.
+        getServer().getGlobalRegionScheduler().runAtFixedRate(this, task -> sessions.drainPending(), 20L, 20L);
+
         for (Player player : getServer().getOnlinePlayers()) {
+            sessions.join(player);
             ticker.start(player);
         }
+
+        AntiXrayCheck.check(this, getLogger());
 
         long masked = worlds.all().stream().filter(WorldInfo::masked).count();
         getLogger().info("Enabled: " + masked + " masked world(s), depth allowance " + config.depthAllowance()
@@ -87,8 +108,8 @@ public final class AtlanticaVeil extends JavaPlugin {
         if (ticker != null) {
             ticker.stopAll();
         }
-        if (entities != null) {
-            entities.unhideAll();
+        if (visibility != null) {
+            visibility.unhideAll();
         }
         if (warmer != null) {
             warmer.close();
@@ -100,6 +121,9 @@ public final class AtlanticaVeil extends JavaPlugin {
         if (surfaces != null) {
             surfaces.clear();
         }
+        if (sessions != null) {
+            sessions.clear();
+        }
     }
 
     public void reload() {
@@ -108,11 +132,31 @@ public final class AtlanticaVeil extends JavaPlugin {
         worlds.rebuild();
         surfaces.clear();
         reveals.clearAll();
-        entities.unhideAll();
+        visibility.unhideAll();
         warmer.close();
         warmer = new SurfaceWarmer(this, stats);
         ticker.restartAll();
         stats.reset();
+    }
+
+    /**
+     * 1.1.0 shipped depth-allowance 4, which left a four block cave layer
+     * under every surface. Migrate it once, keeping a backup of the original.
+     */
+    private void migrateConfig() {
+        if (!VeilConfig.migrate(getConfig(), getLogger())) {
+            return;
+        }
+        try {
+            File file = new File(getDataFolder(), "config.yml");
+            if (file.isFile()) {
+                Files.copy(file.toPath(), new File(getDataFolder(), "config.yml.bak-1.1.0").toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+            saveConfig();
+        } catch (Throwable failure) {
+            getLogger().warning("Could not write config backup: " + failure.getMessage());
+        }
     }
 
     public VeilConfig config() {
@@ -127,6 +171,10 @@ public final class AtlanticaVeil extends JavaPlugin {
         return worlds;
     }
 
+    public SessionRegistry sessions() {
+        return sessions;
+    }
+
     public SurfaceCache surfaces() {
         return surfaces;
     }
@@ -135,15 +183,28 @@ public final class AtlanticaVeil extends JavaPlugin {
         return warmer;
     }
 
+    public DirtyChunkQueue dirty() {
+        return dirty;
+    }
+
     public RevealService reveals() {
         return reveals;
     }
 
-    public EntityHider entities() {
-        return entities;
+    public VisibilityService visibility() {
+        return visibility;
     }
 
     public PlayerTicker ticker() {
         return ticker;
+    }
+
+    public boolean debug() {
+        return debugOverride || config.debug();
+    }
+
+    public boolean toggleDebug() {
+        debugOverride = !debug();
+        return debugOverride;
     }
 }

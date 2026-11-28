@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,7 +14,7 @@ class ChunkSurfaceTest {
         int[] top = new int[256];
         Arrays.fill(top, MaskSettings.NONE);
         top[(limitZ << 4) | limitX] = limitY;
-        return new ChunkSurface(top, 0L, ChunkSurface.Origin.PACKET);
+        return new ChunkSurface(top, 0L, 1L, ChunkSurface.Origin.PACKET);
     }
 
     @Test
@@ -39,5 +40,12 @@ class ChunkSurfaceTest {
         assertTrue(surface.hides(-1, 30, -1));
         assertFalse(surface.hides(-16, 1, -16));
         assertTrue(surface.hides(-17, 1, -17));
+    }
+
+    @Test
+    void keepsGenerationAndOrigin() {
+        ChunkSurface surface = surface(0, 0, 10);
+        assertEquals(1L, surface.generation());
+        assertEquals(ChunkSurface.Origin.PACKET, surface.origin());
     }
 }

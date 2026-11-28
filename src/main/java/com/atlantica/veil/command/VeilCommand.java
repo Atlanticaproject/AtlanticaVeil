@@ -19,7 +19,7 @@ import java.util.StringJoiner;
 
 public final class VeilCommand implements CommandExecutor, TabCompleter {
 
-    private static final List<String> SUBCOMMANDS = List.of("status", "stats", "reload");
+    private static final List<String> SUBCOMMANDS = List.of("status", "stats", "reload", "debug");
 
     private final AtlanticaVeil plugin;
 
@@ -48,8 +48,15 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
                 }
                 yield true;
             }
+            case "debug" -> {
+                if (admin(sender)) {
+                    boolean debug = plugin.toggleDebug();
+                    sender.sendMessage(Component.text("Debug logging " + (debug ? "enabled" : "disabled") + ".", NamedTextColor.GREEN));
+                }
+                yield true;
+            }
             default -> {
-                sender.sendMessage(Component.text("Usage: /veil <status|stats|reload>", NamedTextColor.YELLOW));
+                sender.sendMessage(Component.text("Usage: /veil <status|stats|reload|debug>", NamedTextColor.YELLOW));
                 yield true;
             }
         };
@@ -70,9 +77,11 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(line("platform", Platform.describe() + ", " + plugin.ticker().mode()));
         sender.sendMessage(line("chunks", config.maskChunks() + " (" + masked + " worlds, depth " + config.depthAllowance() + ")"));
         sender.sendMessage(line("reveal", config.revealEnabled() + " (dig " + config.digRadius() + ", ambient " + config.ambientRadius() + ")"));
-        sender.sendMessage(line("entities", config.entitiesEnabled() + " " + categories()));
-        sender.sendMessage(line("cache", plugin.surfaces().size() + " chunks, " + plugin.reveals().size() + " revealed"));
-        sender.sendMessage(line("hidden now", String.valueOf(plugin.entities().hiddenTotal())));
+        sender.sendMessage(line("entities", config.entitiesEnabled() + " " + categories()
+                + " (players " + config.entityPlayers() + ", packet " + config.entityPacketLevel() + ")"));
+        sender.sendMessage(line("cache", plugin.surfaces().size() + " chunks, " + plugin.dirty().pending()
+                + " dirty, " + plugin.reveals().size() + " revealed"));
+        sender.sendMessage(line("hidden now", String.valueOf(plugin.visibility().hiddenTotal())));
     }
 
     private void stats(CommandSender sender) {
@@ -92,6 +101,7 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(line("entity checks", String.valueOf(stats.entityChecks.sum())));
         sender.sendMessage(line("entity hides", stats.entitiesHidden.sum() + " / shows " + stats.entitiesShown.sum()));
         sender.sendMessage(line("tickers", plugin.ticker().tracked() + " on " + Thread.currentThread().getName()));
+        sender.sendMessage(line("sessions", plugin.sessions().size() + " / pending " + plugin.sessions().pending()));
     }
 
     private String categories() {
@@ -114,7 +124,7 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
         String prefix = args[0].toLowerCase(Locale.ROOT);
         return SUBCOMMANDS.stream()
                 .filter(sub -> sub.startsWith(prefix))
-                .filter(sub -> !sub.equals("reload") && !sub.equals("stats") || sender.hasPermission("veil.admin"))
+                .filter(sub -> sub.equals("status") || sender.hasPermission("veil.admin"))
                 .toList();
     }
 }

@@ -2,12 +2,13 @@ package com.atlantica.veil.mask;
 
 /**
  * Player independent result of masking one chunk: the highest hidden block of
- * every column.
+ * every column plus the cache generation it was built for.
  *
- * <p>It holds no tile entities, so the same object can be built from a
- * {@link org.bukkit.ChunkSnapshot} on a worker thread and then reused for every
- * player and every packet. Tile entity filtering happens when a packet is
- * rewritten, because that data belongs to the packet, not to the world.</p>
+ * <p>It holds no tile entities, so the same immutable object can be built from
+ * a {@link org.bukkit.ChunkSnapshot} on a worker thread and reused for every
+ * player and packet. A surface built for an older generation is rejected by
+ * {@link SurfaceCache#seed}, which is what stops a slow worker from
+ * resurrecting a cave that was just dug open.</p>
  */
 public final class ChunkSurface {
 
@@ -17,18 +18,20 @@ public final class ChunkSurface {
         PACKET,
         /** Built from a chunk snapshot on a worker thread. */
         SNAPSHOT,
-        /** Built from the server heightmap on the world thread. */
-        HEIGHTMAP
+        /** Fixed mask line (nether ceiling). */
+        FIXED
     }
 
     private final int[] top;
     private final long builtAt;
+    private final long generation;
     private final int minTop;
     private final Origin origin;
 
-    public ChunkSurface(int[] top, long builtAt, Origin origin) {
+    public ChunkSurface(int[] top, long builtAt, long generation, Origin origin) {
         this.top = top;
         this.builtAt = builtAt;
+        this.generation = generation;
         this.origin = origin;
         int min = MaskSettings.NONE;
         for (int value : top) {
@@ -65,6 +68,10 @@ public final class ChunkSurface {
 
     public long builtAt() {
         return builtAt;
+    }
+
+    public long generation() {
+        return generation;
     }
 
     public Origin origin() {

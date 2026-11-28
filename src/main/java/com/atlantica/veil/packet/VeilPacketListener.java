@@ -4,6 +4,7 @@ import com.atlantica.veil.AtlanticaVeil;
 import com.atlantica.veil.mask.ChunkMasker;
 import com.atlantica.veil.mask.ChunkSurface;
 import com.atlantica.veil.mask.MaskSettings;
+import com.atlantica.veil.mask.SurfaceCache;
 import com.atlantica.veil.world.WorldInfo;
 import com.github.retrooper.packetevents.event.PacketListener;
 import com.github.retrooper.packetevents.event.PacketSendEvent;
@@ -14,26 +15,43 @@ import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.chunk.Column;
 import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
 import com.github.retrooper.packetevents.util.Vector3i;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockAction;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockBreakAnimation;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockEntityData;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityEquipment;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityHeadLook;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityTeleport;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityVelocity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
-import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnPlayer;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateEntityNBT;
 
 import java.util.logging.Level;
 
 /**
- * Rewrites outbound chunk and block packets before they reach the socket.
- * Everything here must stay allocation light and thread safe: PacketEvents can
- * dispatch send events from netty threads.
+ * Rewrites outbound packets before they reach the socket.
+ *
+ * <p>Everything here may run on a netty thread, so the listener never touches
+ * the Bukkit world: the world comes from {@link com.atlantica.veil.session.SessionRegistry},
+ * surfaces from a concurrent cache, and block columns are pure data. When the
+ * answer is unknown the packet is cancelled instead of leaking: one missing
+ * block update is cheap, one visible chest is not.</p>
  */
 public final class VeilPacketListener implements PacketListener {
 
     private final AtlanticaVeil plugin;
 
-    public VeilPacketListener(AtlanticaVeil plugin) {
+    private VeilPacketListener(AtlanticaVeil plugin) {
         this.plugin = plugin;
+    }
+
+    public static VeilPacketListener create(AtlanticaVeil plugin) {
+        return new VeilPacketListener(plugin);
     }
 
     @Override
@@ -48,16 +66,30 @@ public final class VeilPacketListener implements PacketListener {
                 multiBlock(event);
             } else if (type == PacketType.Play.Server.BLOCK_ENTITY_DATA) {
                 blockEntity(event);
+            } else if (type == PacketType.Play.Server.BLOCK_ACTION) {
+                blockAction(event);
+            } else if (type == PacketType.Play.Server.BLOCK_BREAK_ANIMATION) {
+                blockBreakAnimation(event);
+            } else if (isEntityPacket(type)) {
+                entity(event, type);
             }
         } catch (Throwable throwable) {
             plugin.getLogger().log(Level.WARNING, "Failed to rewrite packet " + event.getPacketType(), throwable);
+            // A packet we could not inspect must not reach the client: dropping
+            // one update is harmless, leaking a chest behind the mask is not.
+            event.setCancelled(true);
         }
     }
 
     private void chunk(PacketSendEvent event) {
         User user = event.getUser();
-        WorldInfo info = world(user);
-        if (info == null || !info.masked()) {
+        WorldInfo info = plugin.sessions().info(user.getUUID());
+        if (info == null) {
+            unknownSession(event, user, "chunk");
+            event.setCancelled(true);
+            return;
+        }
+        if (!info.masked()) {
             return;
         }
 
@@ -67,14 +99,15 @@ public final class VeilPacketListener implements PacketListener {
             return;
         }
 
-        ChunkSurface surface = plugin.surfaces().computeIfAbsent(info, column);
+        ChunkSurface surface = plugin.surfaces().computeFromColumn(info, column);
         if (!surface.hidesAnything()) {
             plugin.stats().chunksSkipped.increment();
             return;
         }
 
         long started = System.nanoTime();
-        wrapper.setColumn(ChunkMasker.apply(column, surface, info.settings(), plugin.config().hideTileEntities()));
+        wrapper.setColumn(ChunkMasker.apply(
+                column, surface, info.settings(), plugin.config().hideTileEntities()));
         event.markForReEncode(true);
         plugin.stats().chunksMasked.increment();
         plugin.stats().chunkNanos.add(System.nanoTime() - started);
@@ -83,28 +116,47 @@ public final class VeilPacketListener implements PacketListener {
     private void block(PacketSendEvent event) {
         WrapperPlayServerBlockChange wrapper = new WrapperPlayServerBlockChange(event);
         Vector3i position = wrapper.getBlockPosition();
-        MaskSettings settings = settingsFor(event, position);
-        if (settings == null) {
+        BlockDecision decision = decisionFor(event, position);
+        if (!decision.hidden()) {
             return;
         }
-        wrapper.setBlockState(WrappedBlockState.getByGlobalId(settings.version(), settings.fillerAt(position.getY()), false));
+        if (decision.settings() == null) {
+            event.setCancelled(true);
+            return;
+        }
+        wrapper.setBlockState(WrappedBlockState.getByGlobalId(
+                decision.settings().version(),
+                decision.settings().fillerAt(position.getY()),
+                false));
         event.markForReEncode(true);
         plugin.stats().blockUpdates.increment();
     }
 
     private void multiBlock(PacketSendEvent event) {
         WrapperPlayServerMultiBlockChange wrapper = new WrapperPlayServerMultiBlockChange(event);
-        boolean changed = false;
+        boolean rewritten = false;
+        boolean cancel = false;
         for (WrapperPlayServerMultiBlockChange.EncodedBlock block : wrapper.getBlocks()) {
             Vector3i position = new Vector3i(block.getX(), block.getY(), block.getZ());
-            MaskSettings settings = settingsFor(event, position);
-            if (settings == null) {
+            BlockDecision decision = decisionFor(event, position);
+            if (!decision.hidden()) {
                 continue;
             }
-            block.setBlockId(WrappedBlockState.getByGlobalId(settings.version(), settings.fillerAt(position.getY()), false).getGlobalId());
-            changed = true;
+            if (decision.settings() == null) {
+                cancel = true;
+                break;
+            }
+            block.setBlockId(WrappedBlockState.getByGlobalId(
+                    decision.settings().version(),
+                    decision.settings().fillerAt(position.getY()),
+                    false).getGlobalId());
+            rewritten = true;
         }
-        if (changed) {
+        if (cancel) {
+            event.setCancelled(true);
+            return;
+        }
+        if (rewritten) {
             event.markForReEncode(true);
             plugin.stats().multiBlockUpdates.increment();
         }
@@ -112,40 +164,131 @@ public final class VeilPacketListener implements PacketListener {
 
     private void blockEntity(PacketSendEvent event) {
         WrapperPlayServerBlockEntityData wrapper = new WrapperPlayServerBlockEntityData(event);
-        if (settingsFor(event, wrapper.getPosition()) == null) {
+        BlockDecision decision = decisionFor(event, wrapper.getPosition());
+        if (!decision.hidden()) {
             return;
         }
         event.setCancelled(true);
         plugin.stats().blockEntities.increment();
     }
 
-    /**
-     * Returns the settings when the position must stay hidden for this user.
-     */
-    private MaskSettings settingsFor(ProtocolPacketEvent event, Vector3i position) {
-        if (!plugin.config().rewriteBlockUpdates()) {
-            return null;
+    private void blockAction(PacketSendEvent event) {
+        WrapperPlayServerBlockAction wrapper = new WrapperPlayServerBlockAction(event);
+        if (decisionFor(event, wrapper.getBlockPosition()).hidden()) {
+            event.setCancelled(true);
+            plugin.stats().blockEntities.increment();
         }
-        User user = event.getUser();
-        WorldInfo info = world(user);
-        if (info == null || !info.masked()) {
-            return null;
-        }
-        int limit = plugin.surfaces().topAt(info, position.getX(), position.getZ());
-        if (limit == MaskSettings.NONE || position.getY() > limit) {
-            return null;
-        }
-        if (plugin.reveals().isRevealed(user.getUUID(), position.getX(), position.getY(), position.getZ())) {
-            return null;
-        }
-        return info.settings();
     }
 
-    private WorldInfo world(User user) {
-        Player player = Bukkit.getPlayer(user.getUUID());
-        if (player == null) {
-            return null;
+    private void blockBreakAnimation(PacketSendEvent event) {
+        WrapperPlayServerBlockBreakAnimation wrapper = new WrapperPlayServerBlockBreakAnimation(event);
+        if (decisionFor(event, wrapper.getBlockPosition()).hidden()) {
+            event.setCancelled(true);
         }
-        return plugin.worlds().info(player.getWorld());
+    }
+
+    /**
+     * Entity ids are filtered on netty with the same hidden set the tick thread
+     * maintains. A cancelled spawn means the client never sees the entity, not
+     * even for one tick.
+     */
+    private void entity(PacketSendEvent event, PacketTypeCommon type) {
+        User user = event.getUser();
+        if (plugin.sessions().get(user.getUUID()) == null) {
+            unknownSession(event, user, "entity");
+            event.setCancelled(true);
+            return;
+        }
+        int entityId = entityId(event, type);
+        if (entityId != -1 && plugin.visibility().packetHidden(user.getUUID(), entityId)) {
+            event.setCancelled(true);
+        }
+    }
+
+    private static boolean isEntityPacket(PacketTypeCommon type) {
+        return type == PacketType.Play.Server.SPAWN_ENTITY
+                || type == PacketType.Play.Server.SPAWN_PLAYER
+                || type == PacketType.Play.Server.ENTITY_METADATA
+                || type == PacketType.Play.Server.ENTITY_EQUIPMENT
+                || type == PacketType.Play.Server.ENTITY_TELEPORT
+                || type == PacketType.Play.Server.ENTITY_HEAD_LOOK
+                || type == PacketType.Play.Server.ENTITY_VELOCITY
+                || type == PacketType.Play.Server.ENTITY_EFFECT
+                || type == PacketType.Play.Server.UPDATE_ENTITY_NBT;
+    }
+
+    private static int entityId(PacketSendEvent event, PacketTypeCommon type) {
+        if (type == PacketType.Play.Server.SPAWN_ENTITY) {
+            return new WrapperPlayServerSpawnEntity(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.SPAWN_PLAYER) {
+            return new WrapperPlayServerSpawnPlayer(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.ENTITY_METADATA) {
+            return new WrapperPlayServerEntityMetadata(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.ENTITY_EQUIPMENT) {
+            return new WrapperPlayServerEntityEquipment(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.ENTITY_TELEPORT) {
+            return new WrapperPlayServerEntityTeleport(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.ENTITY_HEAD_LOOK) {
+            return new WrapperPlayServerEntityHeadLook(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.ENTITY_VELOCITY) {
+            return new WrapperPlayServerEntityVelocity(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.ENTITY_EFFECT) {
+            return new WrapperPlayServerEntityEffect(event).getEntityId();
+        }
+        if (type == PacketType.Play.Server.UPDATE_ENTITY_NBT) {
+            return new WrapperPlayServerUpdateEntityNBT(event).getEntityId();
+        }
+        return -1;
+    }
+
+    /**
+     * @return hidden=false to send as is; hidden=true with null settings means
+     * fail closed (cancel the packet); hidden=true with settings means rewrite
+     * the state to filler
+     */
+    private BlockDecision decisionFor(ProtocolPacketEvent event, Vector3i position) {
+        if (!plugin.config().rewriteBlockUpdates()) {
+            return BlockDecision.ALLOW;
+        }
+        User user = event.getUser();
+        WorldInfo info = plugin.sessions().info(user.getUUID());
+        if (info == null) {
+            plugin.sessions().queue(user.getUUID());
+            plugin.sessions().warnOnce(user.getUUID(), "No session for " + user.getUUID() + " on netty; block packets are being cancelled until registration");
+            return BlockDecision.FAIL_CLOSED;
+        }
+        if (!info.masked()) {
+            return BlockDecision.ALLOW;
+        }
+
+        int limit = plugin.surfaces().topAt(info, position.getX(), position.getZ());
+        if (limit == SurfaceCache.UNKNOWN) {
+            plugin.dirty().submit(info, position.getX() >> 4, position.getZ() >> 4);
+            return BlockDecision.FAIL_CLOSED;
+        }
+        if (limit == MaskSettings.NONE || position.getY() > limit) {
+            return BlockDecision.ALLOW;
+        }
+        if (plugin.reveals().isRevealed(user.getUUID(), position.getX(), position.getY(), position.getZ())) {
+            return BlockDecision.ALLOW;
+        }
+        return new BlockDecision(true, info.settings());
+    }
+
+    private void unknownSession(PacketSendEvent event, User user, String kind) {
+        plugin.sessions().queue(user.getUUID());
+        plugin.sessions().warnOnce(user.getUUID(), "No session for " + user.getUUID() + " on netty; " + kind + " packets are cancelled until registration");
+    }
+
+    private record BlockDecision(boolean hidden, MaskSettings settings) {
+        static final BlockDecision ALLOW = new BlockDecision(false, null);
+        static final BlockDecision FAIL_CLOSED = new BlockDecision(true, null);
     }
 }

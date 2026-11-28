@@ -10,12 +10,12 @@ depend: [packetevents]
 commands:
   veil:
     description: AtlanticaVeil administration
-    usage: /veil <status|stats|reload>
+    usage: /veil <status|stats|reload|debug>
     permission: veil.command
 permissions:
   veil.command:
     description: Allows use of /veil
     default: true
   veil.admin:
-    description: Allows /veil reload and stats
+    description: Allows /veil stats, reload and debug
     default: op

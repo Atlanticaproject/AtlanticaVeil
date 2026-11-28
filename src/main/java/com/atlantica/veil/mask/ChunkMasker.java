@@ -10,25 +10,71 @@ import com.github.retrooper.packetevents.protocol.world.chunk.palette.PaletteTyp
 import com.github.retrooper.packetevents.protocol.world.chunk.palette.SingletonPalette;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntPredicate;
 
 /**
- * Computes the hidden line of a chunk and rewrites it.
+ * Rewrites a chunk column into the masked column that is sent to the client.
  *
- * <p>Sections that are hidden completely collapse into a singleton palette
- * section (one object, no block data on the wire), which keeps both CPU time
- * and bandwidth low: a typical chunk only has two or three sections that need
- * per-block edits.</p>
+ * <p>Pure function of {@code Column} -> {@code Column}: the input sections are
+ * never mutated, because the same {@link Column} instance is shared with the
+ * chunk cache and with the packets of other players.</p>
+ *
+ * <p>Every section that intersects the mask line is materialised. A null or
+ * empty section below the line becomes solid filler instead of staying air,
+ * which closes the "holes in the ground" defect of 1.1.0.</p>
  */
 public final class ChunkMasker {
 
     private ChunkMasker() {
     }
 
+    /**
+     * Creates and copies sections. The real implementation produces compact
+     * palette chunks; tests inject a plain implementation so the masking math
+     * does not need the PacketEvents registry.
+     */
+    public interface SectionAllocator {
+        BaseChunk create(ClientVersion version);
+
+        BaseChunk copy(ClientVersion version, BaseChunk source);
+
+        BaseChunk solid(ClientVersion version, int stateId, BaseChunk biomeSource);
+    }
+
+    public static final SectionAllocator DEFAULT_ALLOCATOR = new SectionAllocator() {
+        @Override
+        public BaseChunk create(ClientVersion version) {
+            return new Chunk_v1_18(version);
+        }
+
+        @Override
+        public BaseChunk copy(ClientVersion version, BaseChunk source) {
+            Chunk_v1_18 copy = new Chunk_v1_18(version);
+            if (source != null) {
+                for (int y = 0; y < 16; y++) {
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            copy.set(x, y, z, source.getBlockId(x, y, z));
+                        }
+                    }
+                }
+            }
+            return copy;
+        }
+
+        @Override
+        public BaseChunk solid(ClientVersion version, int stateId, BaseChunk biomeSource) {
+            DataPalette palette = new DataPalette(new SingletonPalette(stateId), null, PaletteType.CHUNK);
+            DataPalette biomes = biomeSource instanceof Chunk_v1_18 original
+                    ? original.getBiomeData()
+                    : null;
+            return new Chunk_v1_18(version, 4096, 0, palette, biomes);
+        }
+    };
+
     public static ChunkSurface buildSurface(Column column, MaskSettings settings) {
-        return buildSurface(column, settings, BlockClassifier::isSurface);
+        return buildSurface(column, settings, TerrainSurfaceClassifier::isTerrainSurfaceId);
     }
 
     /**
@@ -36,43 +82,7 @@ public final class ChunkMasker {
      *                  masking math can be tested without the PE registry
      */
     public static ChunkSurface buildSurface(Column column, MaskSettings settings, IntPredicate isSurface) {
-        int[] top = new int[256];
-
-        if (settings.fixed()) {
-            Arrays.fill(top, settings.fixedTopY());
-        } else {
-            BaseChunk[] sections = column.getChunks();
-            int minY = settings.minY();
-            for (int z = 0; z < 16; z++) {
-                for (int x = 0; x < 16; x++) {
-                    int surface = MaskSettings.NONE;
-                    for (int i = sections.length - 1; i >= 0 && surface == MaskSettings.NONE; i--) {
-                        BaseChunk section = sections[i];
-                        if (section == null || section.isEmpty()) {
-                            continue;
-                        }
-                        int baseY = minY + (i << 4);
-                        for (int y = 15; y >= 0; y--) {
-                            if (isSurface.test(section.getBlockId(x, y, z))) {
-                                surface = baseY + y;
-                                break;
-                            }
-                        }
-                    }
-                    top[(z << 4) | x] = surface == MaskSettings.NONE
-                            ? MaskSettings.NONE
-                            : surface - settings.depthAllowance();
-                }
-            }
-        }
-
-        for (int i = 0; i < top.length; i++) {
-            if (top[i] < settings.minY()) {
-                top[i] = MaskSettings.NONE;
-            }
-        }
-
-        return new ChunkSurface(top, System.currentTimeMillis(), ChunkSurface.Origin.PACKET);
+        return SurfaceService.fromColumn(column, settings, 0L, isSurface);
     }
 
     /**
@@ -94,6 +104,16 @@ public final class ChunkMasker {
     }
 
     public static Column apply(Column column, ChunkSurface surface, MaskSettings settings, boolean hideTileEntities) {
+        return apply(column, surface, settings, hideTileEntities, DEFAULT_ALLOCATOR);
+    }
+
+    public static Column apply(
+            Column column,
+            ChunkSurface surface,
+            MaskSettings settings,
+            boolean hideTileEntities,
+            SectionAllocator allocator) {
+
         if (!surface.hidesAnything()) {
             return column;
         }
@@ -101,65 +121,78 @@ public final class ChunkMasker {
         BaseChunk[] sections = column.getChunks();
         BaseChunk[] result = sections.clone();
         int minY = settings.minY();
+        int maxY = minY + settings.height() - 1;
 
         for (int index = 0; index < sections.length; index++) {
-            BaseChunk section = sections[index];
-            if (section == null) {
-                continue;
-            }
             int sectionMinY = minY + (index << 4);
             int sectionMaxY = sectionMinY + 15;
+            if (sectionMinY > maxY) {
+                break;
+            }
+            int clippedMax = Math.min(sectionMaxY, maxY);
 
-            int maxTop = MaskSettings.NONE;
-            for (int columnIndex = 0; columnIndex < 256; columnIndex++) {
-                int limit = surface.topAtLocal(columnIndex & 15, columnIndex >> 4);
-                if (limit == MaskSettings.NONE || limit < sectionMinY) {
-                    continue;
-                }
-                int local = Math.min(limit, sectionMaxY);
-                if (local > maxTop) {
-                    maxTop = local;
+            boolean any = false;
+            boolean full = true;
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    int limit = surface.topAtLocal(x, z);
+                    if (limit == MaskSettings.NONE || limit < sectionMinY) {
+                        full = false;
+                        continue;
+                    }
+                    any = true;
+                    if (limit < clippedMax) {
+                        full = false;
+                    }
                 }
             }
-            if (maxTop == MaskSettings.NONE) {
+            if (!any) {
                 continue;
             }
 
-            if (maxTop >= sectionMaxY && section instanceof Chunk_v1_18 original) {
-                result[index] = solid(original, settings.fillerAt(sectionMinY + 8), settings.version());
+            if (full && settings.fillerAt(sectionMinY) == settings.fillerAt(clippedMax)) {
+                result[index] = allocator.solid(settings.version(), settings.fillerAt(sectionMinY), sections[index]);
                 continue;
             }
 
+            BaseChunk target = allocator.copy(settings.version(), sections[index]);
             for (int z = 0; z < 16; z++) {
                 for (int x = 0; x < 16; x++) {
                     int limit = surface.topAtLocal(x, z);
                     if (limit == MaskSettings.NONE || limit < sectionMinY) {
                         continue;
                     }
-                    int last = Math.min(limit, sectionMaxY);
+                    int last = Math.min(limit, clippedMax);
                     for (int y = sectionMinY; y <= last; y++) {
-                        section.set(x, y - sectionMinY, z, settings.fillerAt(y));
+                        target.set(x, y - sectionMinY, z, settings.fillerAt(y));
                     }
                 }
             }
+            result[index] = target;
         }
 
         return with(column, result, filterTileEntities(column.getTileEntities(), surface, hideTileEntities));
     }
 
-    private static Chunk_v1_18 solid(Chunk_v1_18 original, int stateId, ClientVersion version) {
-        DataPalette palette = new DataPalette(new SingletonPalette(stateId), null, PaletteType.CHUNK);
-        return new Chunk_v1_18(version, 4096, 0, palette, original.getBiomeData());
-    }
-
     private static Column with(Column original, BaseChunk[] chunks, TileEntity[] tileEntities) {
-        if (original.hasHeightMaps()) {
-            return new Column(original.getX(), original.getZ(), original.isFullChunk(), chunks, tileEntities, original.getHeightmaps());
-        }
+        int x = original.getX();
+        int z = original.getZ();
+        boolean full = original.isFullChunk();
         int[] biomes = original.getBiomeDataInts();
-        if (biomes != null) {
-            return new Column(original.getX(), original.getZ(), original.isFullChunk(), chunks, tileEntities, biomes);
+        byte[] biomeBytes = original.getBiomeDataBytes();
+        if (original.hasHeightMaps()) {
+            var heightmaps = original.getHeightMaps();
+            if (biomes != null) {
+                return new Column(x, z, full, chunks, tileEntities, heightmaps, biomes);
+            }
+            if (biomeBytes != null) {
+                return new Column(x, z, full, chunks, tileEntities, heightmaps, biomeBytes);
+            }
+            return new Column(x, z, full, chunks, tileEntities, original.getHeightmaps());
         }
-        return new Column(original.getX(), original.getZ(), original.isFullChunk(), chunks, tileEntities, original.getBiomeDataBytes());
+        if (biomes != null) {
+            return new Column(x, z, full, chunks, tileEntities, biomes);
+        }
+        return new Column(x, z, full, chunks, tileEntities, biomeBytes);
     }
 }

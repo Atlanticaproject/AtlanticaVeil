@@ -12,6 +12,11 @@ import java.util.logging.Logger;
 /**
  * Immutable, validated snapshot of config.yml. Values are clamped instead of
  * failing startup, so a typo in one number cannot keep the server down.
+ *
+ * <p>Safety-critical switches (fluid/decoration handling, void filling,
+ * fail-closed behaviour, packet filtering) are always on by design. If an
+ * operator turns one off it is reported and ignored, because disabling it
+ * would silently reintroduce the leaks this plugin exists to close.</p>
  */
 public record VeilConfig(
         boolean maskChunks,
@@ -43,11 +48,18 @@ public record VeilConfig(
         int entityChecksPerTick,
         boolean entityLineOfSight,
         Set<EntityCategory> entityTargets,
+        boolean entityPacketLevel,
+        boolean entityPlayers,
+        boolean entityTileEntities,
+        boolean entityRaycast,
         boolean debug
 ) {
 
     public boolean hides(EntityCategory category) {
-        return category != EntityCategory.PLAYER && entityTargets.contains(category);
+        if (category == EntityCategory.PLAYER) {
+            return entityPlayers;
+        }
+        return entityTargets.contains(category);
     }
 
     public static VeilConfig load(FileConfiguration cfg, Logger log) {
@@ -60,13 +72,27 @@ public record VeilConfig(
 
         EnumSet<EntityCategory> targets = EnumSet.noneOf(EntityCategory.class);
         if (cfg.getBoolean("entities.hide.monsters", true)) targets.add(EntityCategory.MONSTER);
-        if (cfg.getBoolean("entities.hide.animals", false)) targets.add(EntityCategory.ANIMAL);
+        if (cfg.getBoolean("entities.hide.animals", true)) targets.add(EntityCategory.ANIMAL);
         if (cfg.getBoolean("entities.hide.items", true)) targets.add(EntityCategory.ITEM);
         if (cfg.getBoolean("entities.hide.misc", true)) targets.add(EntityCategory.MISC);
 
+        force(cfg, log, "chunks.surface.ignore-fluids", true);
+        force(cfg, log, "chunks.surface.ignore-decoration", true);
+        force(cfg, log, "chunks.water.preserve", true);
+        force(cfg, log, "chunks.sections.fill-empty", true);
+        force(cfg, log, "chunks.sections.boundary-per-block", true);
+        force(cfg, log, "chunks.cache.fail-closed", true);
+        force(cfg, log, "chunks.cache.dirty-rebuild", true);
+        force(cfg, log, "chunks.cache.generation-check", true);
+        force(cfg, log, "blocks.rewrite-updates", true);
+        force(cfg, log, "chunks.hide-tile-entities", true);
+        force(cfg, log, "entities.packet-level", true);
+        force(cfg, log, "entities.tile-entities", true);
+        force(cfg, log, "entities.raycast", true);
+
         return new VeilConfig(
                 cfg.getBoolean("chunks.enabled", true),
-                clamp(cfg.getInt("chunks.depth-allowance", 4), 0, 64, "chunks.depth-allowance", log),
+                clamp(cfg.getInt("chunks.depth-allowance", 0), 0, 64, "chunks.depth-allowance", log),
                 cfg.getBoolean("chunks.hide-tile-entities", true),
                 Set.copyOf(ignored),
                 material(cfg.getString("chunks.filler.upper", "STONE"), "STONE", log),
@@ -94,8 +120,32 @@ public record VeilConfig(
                 clamp(cfg.getInt("entities.checks-per-tick", 400), 10, 20_000, "entities.checks-per-tick", log),
                 cfg.getBoolean("entities.line-of-sight", true),
                 Set.copyOf(targets),
+                true,
+                cfg.getBoolean("entities.players", true),
+                true,
+                true,
                 cfg.getBoolean("debug", false)
         );
+    }
+
+    /**
+     * Old configs used depth-allowance 4, which left a four block cave layer
+     * under every surface and was the main source of visible pockets.
+     * Returns true when the value was migrated.
+     */
+    public static boolean migrate(FileConfiguration cfg, Logger log) {
+        if (cfg.getInt("chunks.depth-allowance", 0) == 4) {
+            cfg.set("chunks.depth-allowance", 0);
+            log.warning("config.yml: chunks.depth-allowance 4 -> 0 (old value left a 4 block cave layer)");
+            return true;
+        }
+        return false;
+    }
+
+    private static void force(FileConfiguration cfg, Logger log, String path, boolean expected) {
+        if (cfg.isSet(path) && cfg.getBoolean(path, expected) != expected) {
+            log.warning("config.yml: " + path + " is safety-critical and is forced to " + expected);
+        }
     }
 
     private static int clamp(int value, int min, int max, String path, Logger log) {
