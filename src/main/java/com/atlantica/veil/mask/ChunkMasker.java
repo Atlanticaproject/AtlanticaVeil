@@ -27,15 +27,15 @@ public final class ChunkMasker {
     private ChunkMasker() {
     }
 
-    public static ChunkSurface buildSurface(Column column, MaskSettings settings, boolean hideTileEntities) {
-        return buildSurface(column, settings, hideTileEntities, BlockClassifier::isSurface);
+    public static ChunkSurface buildSurface(Column column, MaskSettings settings) {
+        return buildSurface(column, settings, BlockClassifier::isSurface);
     }
 
     /**
      * @param isSurface classifier for palette state ids; injectable so the
      *                  masking math can be tested without the PE registry
      */
-    public static ChunkSurface buildSurface(Column column, MaskSettings settings, boolean hideTileEntities, IntPredicate isSurface) {
+    public static ChunkSurface buildSurface(Column column, MaskSettings settings, IntPredicate isSurface) {
         int[] top = new int[256];
 
         if (settings.fixed()) {
@@ -72,22 +72,28 @@ public final class ChunkMasker {
             }
         }
 
-        TileEntity[] tileEntities = column.getTileEntities();
-        if (hideTileEntities && tileEntities.length > 0) {
-            List<TileEntity> kept = new ArrayList<>(tileEntities.length);
-            for (TileEntity tileEntity : tileEntities) {
-                int limit = top[((tileEntity.getZ() & 15) << 4) | (tileEntity.getX() & 15)];
-                if (limit == MaskSettings.NONE || tileEntity.getY() > limit) {
-                    kept.add(tileEntity);
-                }
-            }
-            tileEntities = kept.toArray(new TileEntity[0]);
-        }
-
-        return new ChunkSurface(top, tileEntities, System.currentTimeMillis());
+        return new ChunkSurface(top, System.currentTimeMillis(), ChunkSurface.Origin.PACKET);
     }
 
-    public static Column apply(Column column, ChunkSurface surface, MaskSettings settings) {
+    /**
+     * Drops tile entities that sit below the mask line. Runs per packet: the
+     * list is small and belongs to the packet we are about to send.
+     */
+    public static TileEntity[] filterTileEntities(TileEntity[] tileEntities, ChunkSurface surface, boolean hideTileEntities) {
+        if (!hideTileEntities || tileEntities.length == 0 || !surface.hidesAnything()) {
+            return tileEntities;
+        }
+        List<TileEntity> kept = new ArrayList<>(tileEntities.length);
+        for (TileEntity tileEntity : tileEntities) {
+            int limit = surface.topAtLocal(tileEntity.getX() & 15, tileEntity.getZ() & 15);
+            if (limit == MaskSettings.NONE || tileEntity.getY() > limit) {
+                kept.add(tileEntity);
+            }
+        }
+        return kept.toArray(new TileEntity[0]);
+    }
+
+    public static Column apply(Column column, ChunkSurface surface, MaskSettings settings, boolean hideTileEntities) {
         if (!surface.hidesAnything()) {
             return column;
         }
@@ -138,7 +144,7 @@ public final class ChunkMasker {
             }
         }
 
-        return with(column, result, surface.tileEntities());
+        return with(column, result, filterTileEntities(column.getTileEntities(), surface, hideTileEntities));
     }
 
     private static Chunk_v1_18 solid(Chunk_v1_18 original, int stateId, ClientVersion version) {

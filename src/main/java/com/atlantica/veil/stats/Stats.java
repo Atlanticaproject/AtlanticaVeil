@@ -10,6 +10,9 @@ public final class Stats {
     public final LongAdder chunksMasked = new LongAdder();
     public final LongAdder chunksSkipped = new LongAdder();
     public final LongAdder chunkNanos = new LongAdder();
+    public final LongAdder surfacesAsync = new LongAdder();
+    public final LongAdder surfacesSync = new LongAdder();
+    public final LongAdder surfacesDropped = new LongAdder();
     public final LongAdder blockUpdates = new LongAdder();
     public final LongAdder multiBlockUpdates = new LongAdder();
     public final LongAdder blockEntities = new LongAdder();
@@ -22,6 +25,9 @@ public final class Stats {
         chunksMasked.reset();
         chunksSkipped.reset();
         chunkNanos.reset();
+        surfacesAsync.reset();
+        surfacesSync.reset();
+        surfacesDropped.reset();
         blockUpdates.reset();
         multiBlockUpdates.reset();
         blockEntities.reset();

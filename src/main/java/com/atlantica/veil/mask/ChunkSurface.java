@@ -1,22 +1,35 @@
 package com.atlantica.veil.mask;
 
-import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
-
 /**
  * Player independent result of masking one chunk: the highest hidden block of
- * every column plus the tile entities that survive filtering.
+ * every column.
+ *
+ * <p>It holds no tile entities, so the same object can be built from a
+ * {@link org.bukkit.ChunkSnapshot} on a worker thread and then reused for every
+ * player and every packet. Tile entity filtering happens when a packet is
+ * rewritten, because that data belongs to the packet, not to the world.</p>
  */
 public final class ChunkSurface {
 
+    /** Where the surface came from; only used for diagnostics. */
+    public enum Origin {
+        /** Built from a chunk packet column on a netty thread. */
+        PACKET,
+        /** Built from a chunk snapshot on a worker thread. */
+        SNAPSHOT,
+        /** Built from the server heightmap on the world thread. */
+        HEIGHTMAP
+    }
+
     private final int[] top;
-    private final TileEntity[] tileEntities;
     private final long builtAt;
     private final int minTop;
+    private final Origin origin;
 
-    public ChunkSurface(int[] top, TileEntity[] tileEntities, long builtAt) {
+    public ChunkSurface(int[] top, long builtAt, Origin origin) {
         this.top = top;
-        this.tileEntities = tileEntities;
         this.builtAt = builtAt;
+        this.origin = origin;
         int min = MaskSettings.NONE;
         for (int value : top) {
             if (value == MaskSettings.NONE) {
@@ -37,6 +50,10 @@ public final class ChunkSurface {
         return top[(z << 4) | x];
     }
 
+    public int[] top() {
+        return top;
+    }
+
     public boolean hidesAnything() {
         return minTop != MaskSettings.NONE;
     }
@@ -46,11 +63,11 @@ public final class ChunkSurface {
         return limit != MaskSettings.NONE && blockY <= limit;
     }
 
-    public TileEntity[] tileEntities() {
-        return tileEntities;
-    }
-
     public long builtAt() {
         return builtAt;
+    }
+
+    public Origin origin() {
+        return origin;
     }
 }

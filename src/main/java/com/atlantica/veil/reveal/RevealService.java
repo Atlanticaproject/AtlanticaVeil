@@ -4,7 +4,6 @@ import com.atlantica.veil.AtlanticaVeil;
 import com.atlantica.veil.mask.MaskSettings;
 import com.atlantica.veil.stats.Stats;
 import com.atlantica.veil.world.WorldInfo;
-import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
@@ -56,7 +55,8 @@ public final class RevealService {
     }
 
     /**
-     * Reveals the bubble around a freshly broken or placed block. Main thread.
+     * Reveals the bubble around a freshly broken or placed block. Runs on the
+     * world thread.
      */
     public void onDig(Player player, Block block) {
         if (!plugin.config().revealEnabled()) {
@@ -67,7 +67,7 @@ public final class RevealService {
         if (info == null || !info.masked()) {
             return;
         }
-        int limit = plugin.surfaces().topAt(info, block.getX(), block.getZ());
+        int limit = plugin.surfaces().topAtWorldThread(info, block.getX(), block.getZ());
         if (limit == MaskSettings.NONE || block.getY() > limit) {
             return; // above the mask line, nothing to reveal
         }
@@ -76,33 +76,32 @@ public final class RevealService {
 
     /**
      * Keeps a small bubble around underground players visible so walking and
-     * building in a tunnel still renders. Runs once per tick.
+     * building in a tunnel still renders. Runs once per tick on the player's
+     * world thread.
      */
-    public void tick() {
+    public void ambient(Player player) {
         if (!plugin.config().revealEnabled() || plugin.config().ambientRadius() <= 0) {
             return;
         }
-        long now = Bukkit.getCurrentTick();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            World world = player.getWorld();
-            WorldInfo info = plugin.worlds().info(world);
-            if (info == null || !info.masked()) {
-                continue;
-            }
-            var location = player.getLocation();
-            int limit = plugin.surfaces().topAt(info, location.getBlockX(), location.getBlockZ());
-            UUID id = player.getUniqueId();
-            if (limit == MaskSettings.NONE || location.getY() > limit) {
-                nextAmbient.remove(id);
-                continue;
-            }
-            Long next = nextAmbient.get(id);
-            if (next != null && now < next) {
-                continue;
-            }
-            nextAmbient.put(id, now + plugin.config().ambientIntervalTicks());
-            reveal(player, info, location.getBlockX(), location.getBlockY(), location.getBlockZ(), plugin.config().ambientRadius());
+        World world = player.getWorld();
+        WorldInfo info = plugin.worlds().info(world);
+        if (info == null || !info.masked()) {
+            return;
         }
+        var location = player.getLocation();
+        int limit = plugin.surfaces().topAtWorldThread(info, location.getBlockX(), location.getBlockZ());
+        UUID id = player.getUniqueId();
+        if (limit == MaskSettings.NONE || location.getY() > limit) {
+            nextAmbient.remove(id);
+            return;
+        }
+        long now = player.getTicksLived();
+        Long next = nextAmbient.get(id);
+        if (next != null && now < next) {
+            return;
+        }
+        nextAmbient.put(id, now + plugin.config().ambientIntervalTicks());
+        reveal(player, info, location.getBlockX(), location.getBlockY(), location.getBlockZ(), plugin.config().ambientRadius());
     }
 
     private void reveal(Player player, WorldInfo info, int centerX, int centerY, int centerZ, int radius) {
@@ -123,7 +122,7 @@ public final class RevealService {
                 }
                 int x = centerX + dx;
                 int z = centerZ + dz;
-                int limit = plugin.surfaces().topAt(info, x, z);
+                int limit = plugin.surfaces().topAtWorldThread(info, x, z);
                 if (limit == MaskSettings.NONE) {
                     continue;
                 }

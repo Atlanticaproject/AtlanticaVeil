@@ -21,7 +21,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * API ({@link Player#hideEntity}), so they never reach the client at all.
  *
  * <p>Visibility is tested against the masked world: an entity under the mask
- * line stays invisible even when the real caves around it are open.</p>
+ * line stays invisible even when the real caves around it are open. All world
+ * access happens on the tick thread that owns the player, which keeps the
+ * plugin correct under Leaf parallel world ticking and Folia.</p>
  */
 public final class EntityHider {
 
@@ -37,38 +39,34 @@ public final class EntityHider {
         this.stats = stats;
     }
 
-    public void tick() {
+    /**
+     * Runs on the player's tick thread once per tick.
+     */
+    public void scanFor(Player player) {
         var config = plugin.config();
         if (!config.entitiesEnabled() || config.entityTargets().isEmpty()) {
             return;
         }
-        long now = Bukkit.getCurrentTick();
-        int budget = config.entityChecksPerTick();
-
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player.isDead() || player.getGameMode() == GameMode.SPECTATOR) {
-                continue;
-            }
-            UUID id = player.getUniqueId();
-            Long next = nextCheck.get(id);
-            if (next != null && now < next) {
-                continue;
-            }
-            if (budget <= 0) {
-                nextCheck.put(id, now + 1);
-                continue;
-            }
-            budget -= scan(player, budget);
-            nextCheck.put(id, now + config.entityIntervalTicks());
+        if (player.isDead() || player.getGameMode() == GameMode.SPECTATOR) {
+            return;
         }
+        WorldInfo info = plugin.worlds().info(player.getWorld());
+        if (info == null || !info.masked()) {
+            return;
+        }
+
+        UUID id = player.getUniqueId();
+        long now = player.getTicksLived();
+        Long next = nextCheck.get(id);
+        if (next != null && now < next) {
+            return;
+        }
+        nextCheck.put(id, now + config.entityIntervalTicks());
+        scan(player, info, config.entityChecksPerTick());
     }
 
-    private int scan(Player player, int budget) {
+    private void scan(Player player, WorldInfo info, int budget) {
         World world = player.getWorld();
-        WorldInfo info = plugin.worlds().info(world);
-        if (info == null || !info.masked()) {
-            return 0;
-        }
         double radius = plugin.config().entityDistance();
         Collection<Entity> nearby = world.getNearbyEntities(player.getLocation(), radius, radius, radius, entity -> entity != player);
         int used = 0;
@@ -90,8 +88,52 @@ public final class EntityHider {
             update(player, entity, isVisible(player, entity, info));
         }
 
+        prune(player);
         stats.entityChecks.add(used);
-        return used;
+    }
+
+    /**
+     * Hides a freshly spawned entity before the tracker can send it, which
+     * removes the one tick ESP flash a periodic scan would leave. Runs on the
+     * entity's world thread.
+     */
+    public void hideIfBuried(Entity entity) {
+        if (entity instanceof Player) {
+            return;
+        }
+        var config = plugin.config();
+        if (!config.entitiesEnabled() || !config.hides(EntityCategory.of(entity))) {
+            return;
+        }
+        World world = entity.getWorld();
+        WorldInfo info = plugin.worlds().info(world);
+        if (info == null || !info.masked()) {
+            return;
+        }
+        Location center = entity.getLocation().add(0.0, entity.getBoundingBox().getHeight() * 0.5, 0.0);
+        int limit = plugin.surfaces().topAt(info, center.getBlockX(), center.getBlockZ());
+        if (limit == MaskSettings.NONE || center.getY() > limit) {
+            return;
+        }
+        double radius = config.entityDistance();
+        double radiusSquared = radius * radius;
+        for (Player player : world.getPlayers()) {
+            if (player.isDead() || player.getGameMode() == GameMode.SPECTATOR) {
+                continue;
+            }
+            if (player.getLocation().distanceSquared(center) > radiusSquared) {
+                continue;
+            }
+            Location eye = player.getEyeLocation();
+            int playerLimit = plugin.surfaces().topAt(info, eye.getBlockX(), eye.getBlockZ());
+            if (playerLimit != MaskSettings.NONE && eye.getY() <= playerLimit) {
+                continue; // both underground, the ambient bubble decides
+            }
+            if (hidden(player).putIfAbsent(entity.getUniqueId(), entity) == null) {
+                player.hideEntity(plugin, entity);
+                stats.entitiesHidden.increment();
+            }
+        }
     }
 
     private boolean isVisible(Player player, Entity entity, WorldInfo info) {
@@ -146,10 +188,10 @@ public final class EntityHider {
     }
 
     private void update(Player player, Entity entity, boolean visible) {
-        Map<UUID, Entity> set = hidden.computeIfAbsent(player.getUniqueId(), ignored -> new ConcurrentHashMap<>());
+        Map<UUID, Entity> set = hidden(player);
         UUID entityId = entity.getUniqueId();
         if (!visible) {
-            if (set.put(entityId, entity) == null) {
+            if (set.putIfAbsent(entityId, entity) == null) {
                 player.hideEntity(plugin, entity);
                 stats.entitiesHidden.increment();
             }
@@ -159,9 +201,39 @@ public final class EntityHider {
         }
     }
 
+    private void prune(Player player) {
+        Map<UUID, Entity> set = hidden.get(player.getUniqueId());
+        if (set == null || set.isEmpty()) {
+            return;
+        }
+        set.entrySet().removeIf(entry -> {
+            Entity entity = entry.getValue();
+            return !entity.isValid() || entity.isDead();
+        });
+    }
+
+    private Map<UUID, Entity> hidden(Player player) {
+        return hidden.computeIfAbsent(player.getUniqueId(), ignored -> new ConcurrentHashMap<>());
+    }
+
     public int hiddenCount(Player player) {
         Map<UUID, Entity> set = hidden.get(player.getUniqueId());
         return set == null ? 0 : set.size();
+    }
+
+    /**
+     * Shows everything this plugin hid for one player. Called on world change
+     * and quit.
+     */
+    public void clear(Player player) {
+        Map<UUID, Entity> set = hidden.remove(player.getUniqueId());
+        nextCheck.remove(player.getUniqueId());
+        if (set == null) {
+            return;
+        }
+        for (Entity entity : set.values()) {
+            player.showEntity(plugin, entity);
+        }
     }
 
     /**
@@ -170,20 +242,10 @@ public final class EntityHider {
      */
     public void unhideAll() {
         for (Player player : Bukkit.getOnlinePlayers()) {
-            Map<UUID, Entity> set = hidden.remove(player.getUniqueId());
-            if (set == null) {
-                continue;
-            }
-            for (Entity entity : set.values()) {
-                player.showEntity(plugin, entity);
-            }
+            clear(player);
         }
+        hidden.clear();
         nextCheck.clear();
-    }
-
-    public void clear(Player player) {
-        hidden.remove(player.getUniqueId());
-        nextCheck.remove(player.getUniqueId());
     }
 
     public int hiddenTotal() {

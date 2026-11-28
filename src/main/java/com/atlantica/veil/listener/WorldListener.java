@@ -5,7 +5,9 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.ChunkUnloadEvent;
 
 public final class WorldListener implements Listener {
@@ -16,20 +18,37 @@ public final class WorldListener implements Listener {
         this.plugin = plugin;
     }
 
+    /**
+     * Warms the surface cache while the chunk packet is still being built, so
+     * the rewrite itself stays a memory operation.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onChunkLoad(ChunkLoadEvent event) {
+        plugin.warmer().submit(event.getChunk());
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkUnload(ChunkUnloadEvent event) {
         plugin.surfaces().invalidate(event.getWorld().getUID(), event.getChunk().getX(), event.getChunk().getZ());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        plugin.ticker().start(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
+        plugin.ticker().stop(event.getPlayer().getUniqueId());
         plugin.reveals().clear(event.getPlayer().getUniqueId());
         plugin.entities().clear(event.getPlayer());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldChange(PlayerChangedWorldEvent event) {
+        plugin.ticker().stop(event.getPlayer().getUniqueId());
         plugin.reveals().clear(event.getPlayer().getUniqueId());
         plugin.entities().clear(event.getPlayer());
+        plugin.ticker().start(event.getPlayer());
     }
 }

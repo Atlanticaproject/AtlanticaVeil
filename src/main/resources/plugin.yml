@@ -5,6 +5,7 @@ description: Hides caves, underground bases, ores, containers and unseen entitie
 author: Atlantica
 website: https://github.com/Atlanticaproject/AtlanticaVeil
 api-version: '26.3'
+folia-supported: true
 depend: [packetevents]
 commands:
   veil:

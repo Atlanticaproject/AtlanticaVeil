@@ -1,6 +1,5 @@
 package com.atlantica.veil.mask;
 
-import com.github.retrooper.packetevents.protocol.world.chunk.TileEntity;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -14,7 +13,7 @@ class ChunkSurfaceTest {
         int[] top = new int[256];
         Arrays.fill(top, MaskSettings.NONE);
         top[(limitZ << 4) | limitX] = limitY;
-        return new ChunkSurface(top, new TileEntity[0], 0L);
+        return new ChunkSurface(top, 0L, ChunkSurface.Origin.PACKET);
     }
 
     @Test

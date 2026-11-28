@@ -102,7 +102,7 @@ class ChunkMaskerTest {
     }
 
     private static ChunkSurface surface(Column column) {
-        return ChunkMasker.buildSurface(column, SETTINGS, false, id -> id == STONE || id == GRASS);
+        return ChunkMasker.buildSurface(column, SETTINGS, id -> id == STONE || id == GRASS);
     }
 
     @Test
@@ -117,7 +117,7 @@ class ChunkMaskerTest {
     void replacesHiddenBlocksWithFiller() {
         Column source = column();
         ChunkSurface surface = surface(source);
-        Column masked = ChunkMasker.apply(source, surface, SETTINGS);
+        Column masked = ChunkMasker.apply(source, surface, SETTINGS, true);
 
         assertEquals(DEEPSLATE_FILLER, masked.getChunks()[3].getBlockId(0, 0, 0)); // y = -48
         assertEquals(STONE_FILLER, masked.getChunks()[7].getBlockId(0, 0, 0));     // y = 48
@@ -128,7 +128,7 @@ class ChunkMaskerTest {
     void keepsSurfaceBlocksAndAirAbove() {
         Column source = column();
         ChunkSurface surface = surface(source);
-        Column masked = ChunkMasker.apply(source, surface, SETTINGS);
+        Column masked = ChunkMasker.apply(source, surface, SETTINGS, true);
 
         assertEquals(STONE, masked.getChunks()[7].getBlockId(0, 13, 0)); // y = 61, untouched
         assertEquals(GRASS, masked.getChunks()[8].getBlockId(0, 0, 0));  // y = 64
@@ -140,7 +140,7 @@ class ChunkMaskerTest {
     void switchesToLowerFillerBelowTheConfiguredY() {
         Column source = column();
         ChunkSurface surface = surface(source);
-        Column masked = ChunkMasker.apply(source, surface, SETTINGS);
+        Column masked = ChunkMasker.apply(source, surface, SETTINGS, true);
 
         assertEquals(DEEPSLATE_FILLER, masked.getChunks()[1].getBlockId(5, 15, 5)); // y = -33
         assertEquals(DEEPSLATE_FILLER, masked.getChunks()[3].getBlockId(5, 0, 5));  // y = -16

@@ -35,9 +35,13 @@ chunks:
     enabled: true
 
   cache:
-    # Cached per-chunk surface data (256 ints + tile entities each).
+    # Cached per-chunk surface data (256 ints each, shared by all players).
     size: 4096
     ttl-seconds: 120
+    # Build surface data on worker threads from chunk snapshots, so the netty
+    # thread that sends the chunk only has to swap values.
+    async: true
+    async-threads: 2
 
 blocks:
   # Rewrite single block updates that would otherwise leak masked blocks.
@@ -59,7 +63,8 @@ entities:
   enabled: true
   interval-ticks: 2
   max-distance: 64
-  # Global budget for visibility checks per tick.
+  # Check budget per player per tick (each player is scanned on their own
+  # world thread, so this is not a global limit).
   checks-per-tick: 400
   line-of-sight: true
   hide:

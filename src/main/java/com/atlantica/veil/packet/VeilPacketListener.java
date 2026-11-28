@@ -74,7 +74,7 @@ public final class VeilPacketListener implements PacketListener {
         }
 
         long started = System.nanoTime();
-        wrapper.setColumn(ChunkMasker.apply(column, surface, info.settings()));
+        wrapper.setColumn(ChunkMasker.apply(column, surface, info.settings(), plugin.config().hideTileEntities()));
         event.markForReEncode(true);
         plugin.stats().chunksMasked.increment();
         plugin.stats().chunkNanos.add(System.nanoTime() - started);

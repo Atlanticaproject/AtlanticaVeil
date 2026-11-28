@@ -2,6 +2,7 @@ package com.atlantica.veil.command;
 
 import com.atlantica.veil.AtlanticaVeil;
 import com.atlantica.veil.entity.EntityCategory;
+import com.atlantica.veil.platform.Platform;
 import com.atlantica.veil.world.WorldInfo;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -66,6 +67,7 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
         var config = plugin.config();
         long masked = plugin.worlds().all().stream().filter(WorldInfo::masked).count();
         sender.sendMessage(Component.text("AtlanticaVeil " + plugin.getPluginMeta().getVersion(), NamedTextColor.AQUA));
+        sender.sendMessage(line("platform", Platform.describe() + ", " + plugin.ticker().mode()));
         sender.sendMessage(line("chunks", config.maskChunks() + " (" + masked + " worlds, depth " + config.depthAllowance() + ")"));
         sender.sendMessage(line("reveal", config.revealEnabled() + " (dig " + config.digRadius() + ", ambient " + config.ambientRadius() + ")"));
         sender.sendMessage(line("entities", config.entitiesEnabled() + " " + categories()));
@@ -82,11 +84,14 @@ public final class VeilCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage(Component.text("AtlanticaVeil stats", NamedTextColor.AQUA));
         sender.sendMessage(line("chunks masked", chunks + " (" + String.format(Locale.ROOT, "%.1f", micros) + " us avg)"));
         sender.sendMessage(line("chunks unchanged", String.valueOf(stats.chunksSkipped.sum())));
+        sender.sendMessage(line("surfaces async", stats.surfacesAsync.sum() + " / sync " + stats.surfacesSync.sum()
+                + " / dropped " + stats.surfacesDropped.sum()));
         sender.sendMessage(line("block updates", stats.blockUpdates.sum() + " / multi " + stats.multiBlockUpdates.sum()));
         sender.sendMessage(line("block entities", String.valueOf(stats.blockEntities.sum())));
         sender.sendMessage(line("reveal blocks sent", String.valueOf(stats.revealBlocks.sum())));
         sender.sendMessage(line("entity checks", String.valueOf(stats.entityChecks.sum())));
         sender.sendMessage(line("entity hides", stats.entitiesHidden.sum() + " / shows " + stats.entitiesShown.sum()));
+        sender.sendMessage(line("tickers", plugin.ticker().tracked() + " on " + Thread.currentThread().getName()));
     }
 
     private String categories() {
